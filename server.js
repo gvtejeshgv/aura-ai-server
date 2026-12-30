@@ -115,6 +115,19 @@ function clip(value, maxLen) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) + "..." : trimmed;
 }
 
+function stripTaskPrefix(text) {
+  return String(text || "")
+    .replace(/^\[Attached file:[^\]]*\]\s*/i, "")
+    .replace(/^Task:\s*(Image Generation|Video Generation)\.\s*/i, "")
+    .trim();
+}
+
+function buildFreeImageUrl(promptText) {
+  const cleanPrompt = clip(promptText.replace(/\s+/g, " "), 500);
+  const seed = Math.floor(Math.random() * 1000000);
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=768&height=768&seed=${seed}&nologo=true`;
+}
+
 function shortReason(err) {
   if (err?.status === 504) return "timeout";
   if (err?.status === 429) return "429 quota";
@@ -360,9 +373,50 @@ app.get("/health", (req, res) => {
 
 app.post("/chat", async (req, res) => {
   try {
-    const { message, prompt, image } = req.body || {};
-    const parts = [];
+    const { message, prompt, image, mode } = req.body || {};
+    const rawText =
+      (typeof message === "string" && message.trim()) ||
+      (typeof prompt === "string" && prompt.trim()) ||
+      "";
+    const normalizedMode = String(mode || "").trim().toLowerCase();
+    const isImageMode =
+      normalizedMode === "image generation" ||
+      /^Task:\s*Image Generation\./i.test(rawText);
+    const isVideoMode =
+      normalizedMode === "video generation" ||
+      /^Task:\s*Video Generation\./i.test(rawText);
 
+    // Handle Image Generation directly (free no-key classic endpoint)
+    if (isImageMode && !image) {
+      const cleanPrompt = stripTaskPrefix(rawText);
+      if (!cleanPrompt) {
+        return res.json({ reply: "Please describe the image you want to generate." });
+      }
+      const imageUrl = buildFreeImageUrl(cleanPrompt);
+      return res.json({
+        reply: `Generated image for: ${cleanPrompt}`,
+        imageUrl,
+        model: "pollinations-classic",
+      });
+    }
+
+    // Handle Video Generation cleanly (no free no-key MP4 API currently)
+    if (isVideoMode && !image) {
+      const cleanPrompt = stripTaskPrefix(rawText);
+      if (!cleanPrompt) {
+        return res.json({ reply: "Please describe the video scene you want to generate." });
+      }
+      const imageUrl = buildFreeImageUrl(`${cleanPrompt}, cinematic wide shot still frame`);
+      return res.json({
+        reply:
+          `Live MP4 video generation needs a paid video API (Google Veo 3.1 starts at $0.05/sec; there is no free no-key MP4 API right now).\n` +
+          `Here is a generated preview frame for: ${cleanPrompt}`,
+        imageUrl,
+        model: "pollinations-classic-preview",
+      });
+    }
+
+    const parts = [];
     if (image) {
       parts.push({
         inlineData: {
@@ -372,12 +426,9 @@ app.post("/chat", async (req, res) => {
       });
     }
 
-    const userText =
-      (typeof message === "string" && message.trim()) ||
-      (typeof prompt === "string" && prompt.trim()) ||
-      "Describe and analyze this image in detail.";
-
-    parts.push({ text: userText });
+    parts.push({
+      text: rawText || "Describe and analyze this image in detail.",
+    });
 
     const result = await callGemini(parts, {
       timeoutMs: 20000,
