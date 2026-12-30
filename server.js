@@ -7,6 +7,7 @@ app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 const MODEL_CHAIN = [
   ...new Set(
     [
@@ -22,6 +23,8 @@ const MODEL_CHAIN = [
 
 const benchedUntil = new Map();
 const buildJobs = new Map();
+const reportLogs = [];
+const MAX_REPORTS = 200;
 const JOB_TTL_MS = 15 * 60 * 1000;
 
 setInterval(() => {
@@ -103,6 +106,12 @@ function isTemporaryModelError(status, message) {
       message || ""
     )
   );
+}
+
+function clip(value, maxLen) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) + "..." : trimmed;
 }
 
 async function callSingleModel(model, parts, timeoutMs) {
@@ -398,6 +407,42 @@ app.post("/repair-app", async (req, res) => {
   } catch (err) {
     return res.status(500).json({ error: err.message || "Repair failed" });
   }
+});
+
+app.post("/report-ai", (req, res) => {
+  const reason = clip(req.body?.reason, 120);
+  if (!reason) {
+    return res.status(400).json({ error: "Missing report reason" });
+  }
+
+  const entry = {
+    id: crypto.randomUUID(),
+    createdAt: new Date().toISOString(),
+    source: clip(req.body?.source || "chat", 40),
+    reason,
+    note: clip(req.body?.note || "", 500),
+    prompt: clip(req.body?.prompt || "", 1000),
+    content: clip(req.body?.content || "", 2000),
+  };
+
+  reportLogs.unshift(entry);
+  if (reportLogs.length > MAX_REPORTS) {
+    reportLogs.length = MAX_REPORTS;
+  }
+
+  console.log("[AI REPORT]", JSON.stringify(entry));
+  return res.status(201).json({ ok: true, reportId: entry.id });
+});
+
+app.get("/reports", (req, res) => {
+  if (!ADMIN_TOKEN) {
+    return res.status(403).json({ error: "Set ADMIN_TOKEN on Render to view reports." });
+  }
+  const provided = String(req.headers["x-admin-token"] || "");
+  if (provided !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  return res.json({ count: reportLogs.length, reports: reportLogs });
 });
 
 const PORT = process.env.PORT || 3000;
