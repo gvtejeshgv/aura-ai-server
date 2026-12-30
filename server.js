@@ -15,13 +15,14 @@ const MODEL_CHAIN = [
       "gemini-3.5-flash-lite",
       "gemini-3.1-flash-lite",
       "gemini-3.8-flash",
-      "gemini-3.6-flash",
+      "gemini-4-hydrogen",
       "gemini-helium",
     ].filter(Boolean)
   ),
 ];
 
 const benchedUntil = new Map();
+const lastModelStatus = new Map();
 const buildJobs = new Map();
 const reportLogs = [];
 const MAX_REPORTS = 200;
@@ -114,7 +115,16 @@ function clip(value, maxLen) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) + "..." : trimmed;
 }
 
-async function callSingleModel(model, parts, timeoutMs) {
+function shortReason(err) {
+  if (err?.status === 504) return "timeout";
+  if (err?.status === 429) return "429 quota";
+  if (err?.status === 503) return "503 busy";
+  if (err?.status === 404) return "404 not found";
+  if (err?.status) return `${err.status}: ${clip(err.message || "error", 50)}`;
+  return clip(err?.message || "error", 50);
+}
+
+async function callSingleModel(model, parts, timeoutMs, thinkingLevel = "LOW") {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
@@ -123,7 +133,12 @@ async function callSingleModel(model, parts, timeoutMs) {
     const response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts }] }),
+      body: JSON.stringify({
+        contents: [{ parts }],
+        generationConfig: {
+          thinkingConfig: { thinkingLevel },
+        },
+      }),
       signal: controller.signal,
     });
 
@@ -178,22 +193,47 @@ async function callSingleModel(model, parts, timeoutMs) {
   }
 }
 
-async function callGemini(parts, timeoutMs = 28000) {
+async function callGemini(parts, opts = {}) {
   if (!GEMINI_API_KEY) {
     throw new Error("GEMINI_API_KEY is not set on Render.");
   }
 
-  const models = getOrderedModels();
+  const {
+    timeoutMs = 24000,
+    thinkingLevel = "LOW",
+    maxModels = MODEL_CHAIN.length,
+    totalBudgetMs = 60000,
+  } = typeof opts === "number" ? { timeoutMs: opts } : opts;
+
+  const models = getOrderedModels().slice(0, maxModels);
+  const startedAt = Date.now();
+  const attempts = [];
   let lastError = null;
 
   for (const model of models) {
+    const remaining = totalBudgetMs - (Date.now() - startedAt);
+    if (remaining < 4000) break;
+
+    const effectiveTimeout = Math.min(timeoutMs, remaining);
+    const t0 = Date.now();
+
     try {
-      const text = await callSingleModel(model, parts, timeoutMs);
-      console.log(`[Gemini] OK using ${model}`);
+      const text = await callSingleModel(model, parts, effectiveTimeout, thinkingLevel);
+      const ms = Date.now() - t0;
+      lastModelStatus.set(model, { ok: true, ms, at: new Date().toISOString() });
+      console.log(`[Gemini] OK using ${model} in ${ms}ms`);
       return { text, model };
     } catch (err) {
       lastError = err;
-      console.warn(`[Gemini] ${model} failed (${err.status || "err"}): ${err.message}`);
+      const reason = shortReason(err);
+      attempts.push(`${model}: ${reason}`);
+      lastModelStatus.set(model, {
+        ok: false,
+        status: err.status || null,
+        error: reason,
+        at: new Date().toISOString(),
+      });
+      console.warn(`[Gemini] ${model} failed (${reason}): ${err.message}`);
 
       if (isFatalAuthError(err.status, err.message)) {
         throw err;
@@ -205,7 +245,7 @@ async function callGemini(parts, timeoutMs = 28000) {
       }
 
       if (isTemporaryModelError(err.status, err.message)) {
-        const cooldownMs = err.status === 429 ? 60 * 1000 : 2 * 60 * 1000;
+        const cooldownMs = err.status === 429 ? 60 * 1000 : 90 * 1000;
         benchModel(model, cooldownMs);
         continue;
       }
@@ -214,11 +254,8 @@ async function callGemini(parts, timeoutMs = 28000) {
     }
   }
 
-  const details = lastError?.message || "All models unavailable.";
-  if (isTemporaryModelError(lastError?.status, details)) {
-    throw new Error(`All Gemini models are temporarily busy. Please try again in a minute. (${details})`);
-  }
-  throw new Error(details);
+  const summary = attempts.length > 0 ? attempts.join("; ") : (lastError?.message || "No models left");
+  throw new Error(`All tried models failed (${summary})`);
 }
 
 async function runBuildJob(jobId, userPrompt) {
@@ -226,49 +263,52 @@ async function runBuildJob(jobId, userPrompt) {
   if (!job) return;
 
   try {
-    // 1. Plan app structure
+    // 1. Optional quick plan (skips straight to generate if slow or busy)
     job.step = "planning";
     job.updatedAt = Date.now();
-    const planRes = await callGemini(
-      [
-        {
-          text:
-            "Return ONLY valid JSON with keys title, screens, coreFeatures, and stateKeys for this mobile web app. No explanation.\nRequest: " +
-            userPrompt,
-        },
-      ],
-      20000
-    );
-    const plan = stripFences(planRes.text);
+    let plan = "";
+    try {
+      const planRes = await callGemini(
+        [
+          {
+            text:
+              "Return ONLY compact JSON with keys title, screens, coreFeatures, and stateKeys for this mobile web app. No explanation.\nRequest: " +
+              userPrompt,
+          },
+        ],
+        { timeoutMs: 10000, totalBudgetMs: 14000, maxModels: 2, thinkingLevel: "LOW" }
+      );
+      plan = stripFences(planRes.text);
+    } catch (planErr) {
+      console.warn(`[Build ${jobId}] Plan skipped: ${planErr.message}`);
+    }
 
     // 2. Generate complete single-file HTML/CSS/JS
     job.step = "generating";
     job.updatedAt = Date.now();
-    const genRes = await callGemini(
-      [
-        {
-          text:
-            "Build a complete, working, self-contained single-file index.html mobile app.\n" +
-            "Rules:\n" +
-            "- Inline ALL CSS in <style> and ALL JavaScript in <script>.\n" +
-            '- Include <meta name="viewport" content="width=device-width, initial-scale=1.0">.\n' +
-            "- Do NOT use external CDNs, fonts, or scripts so it works offline in Android WebView.\n" +
-            "- Wrap any localStorage calls in try/catch.\n" +
-            "- Clean, modern, touch-friendly mobile UI.\n" +
-            "- Zero placeholder TODOs or broken buttons.\n" +
-            "- Return ONLY raw HTML starting with <!DOCTYPE html> and ending with </html>.\n\n" +
-            "Plan:\n" +
-            plan +
-            "\n\nUser request:\n" +
-            userPrompt,
-        },
-      ],
-      30000
-    );
+    const genPrompt =
+      "Build a complete, working, self-contained single-file index.html mobile app.\n" +
+      "Rules:\n" +
+      "- Inline ALL CSS in <style> and ALL JavaScript in <script>.\n" +
+      '- Include <meta name="viewport" content="width=device-width, initial-scale=1.0">.\n' +
+      "- Do NOT use external CDNs, fonts, or scripts so it works offline in Android WebView.\n" +
+      "- Wrap any localStorage calls in try/catch.\n" +
+      "- Clean, modern, touch-friendly mobile UI.\n" +
+      "- Zero placeholder TODOs or broken buttons.\n" +
+      "- Return ONLY raw HTML starting with <!DOCTYPE html> and ending with </html>.\n\n" +
+      (plan ? "Plan:\n" + plan + "\n\n" : "") +
+      "User request:\n" +
+      userPrompt;
+
+    const genRes = await callGemini([{ text: genPrompt }], {
+      timeoutMs: 32000,
+      totalBudgetMs: 60000,
+      thinkingLevel: "LOW",
+    });
     let html = extractHtml(genRes.text);
     job.model = genRes.model;
 
-    // 3. Verify structure and auto-repair if incomplete
+    // 3. Verify structure and auto-repair only if incomplete
     job.step = "verifying";
     job.updatedAt = Date.now();
     if (isHtmlBroken(html)) {
@@ -280,7 +320,7 @@ async function runBuildJob(jobId, userPrompt) {
               html,
           },
         ],
-        30000
+        { timeoutMs: 25000, totalBudgetMs: 30000, thinkingLevel: "LOW" }
       );
       html = extractHtml(fixRes.text);
       job.model = fixRes.model;
@@ -306,7 +346,16 @@ app.get("/", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true, models: MODEL_CHAIN, activeOrder: getOrderedModels() });
+  const modelStatus = {};
+  for (const [k, v] of lastModelStatus.entries()) {
+    modelStatus[k] = v;
+  }
+  res.json({
+    ok: true,
+    models: MODEL_CHAIN,
+    activeOrder: getOrderedModels(),
+    lastModelStatus: modelStatus,
+  });
 });
 
 app.post("/chat", async (req, res) => {
@@ -330,7 +379,11 @@ app.post("/chat", async (req, res) => {
 
     parts.push({ text: userText });
 
-    const result = await callGemini(parts, 28000);
+    const result = await callGemini(parts, {
+      timeoutMs: 20000,
+      totalBudgetMs: 45000,
+      thinkingLevel: "LOW",
+    });
     res.json({ reply: result.text, model: result.model });
   } catch (err) {
     res.status(500).json({ reply: "Server error: " + err.message });
@@ -395,7 +448,7 @@ app.post("/repair-app", async (req, res) => {
             html,
         },
       ],
-      30000
+      { timeoutMs: 28000, totalBudgetMs: 55000, thinkingLevel: "LOW" }
     );
 
     const fixed = extractHtml(fixRes.text);
