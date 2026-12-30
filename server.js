@@ -8,6 +8,10 @@ app.use(express.json({ limit: "15mb" }));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
+const CF_ACCOUNT_ID = (process.env.CF_ACCOUNT_ID || "").trim();
+const CF_API_TOKEN = (process.env.CF_API_TOKEN || "").trim();
+const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+
 const MODEL_CHAIN = [
   ...new Set(
     [
@@ -119,13 +123,74 @@ function stripTaskPrefix(text) {
   return String(text || "")
     .replace(/^\[Attached file:[^\]]*\]\s*/i, "")
     .replace(/^Task:\s*(Image Generation|Video Generation)\.\s*/i, "")
+    .replace(/^(Generated image for:\s*)+/i, "")
     .trim();
 }
 
 function buildFreeImageUrl(promptText) {
   const cleanPrompt = clip(promptText.replace(/\s+/g, " "), 500);
-  const seed = Math.floor(Math.random() * 1000000);
-  return `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=768&height=768&seed=${seed}&nologo=true`;
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=768&height=768`;
+}
+
+async function callCloudflareImage(promptText) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/${CF_IMAGE_MODEL}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${CF_API_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt: clip(promptText, 1800),
+        steps: 4,
+      }),
+      signal: controller.signal,
+    });
+
+    const rawText = await response.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(`Invalid Cloudflare response (HTTP ${response.status}).`);
+    }
+
+    if (!response.ok || data?.success === false) {
+      const apiErr =
+        data?.errors?.[0]?.message ||
+        `Cloudflare Workers AI error (HTTP ${response.status}).`;
+      throw new Error(apiErr);
+    }
+
+    const imageBase64 = data?.result?.image;
+    if (!imageBase64 || typeof imageBase64 !== "string") {
+      throw new Error("Cloudflare returned no image data.");
+    }
+
+    return imageBase64;
+  } catch (err) {
+    if (err.name === "AbortError") {
+      throw new Error("Image generation timed out. Please try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function generateImage(promptText) {
+  if (CF_ACCOUNT_ID && CF_API_TOKEN) {
+    const imageBase64 = await callCloudflareImage(promptText);
+    return { imageBase64, model: "cf-flux-1-schnell" };
+  }
+  return {
+    imageUrl: buildFreeImageUrl(promptText),
+    model: "pollinations-classic",
+  };
 }
 
 function shortReason(err) {
@@ -367,6 +432,7 @@ app.get("/health", (req, res) => {
     ok: true,
     models: MODEL_CHAIN,
     activeOrder: getOrderedModels(),
+    imageProvider: CF_ACCOUNT_ID && CF_API_TOKEN ? "cloudflare-flux-1-schnell" : "pollinations-classic",
     lastModelStatus: modelStatus,
   });
 });
@@ -386,34 +452,46 @@ app.post("/chat", async (req, res) => {
       normalizedMode === "video generation" ||
       /^Task:\s*Video Generation\./i.test(rawText);
 
-    // Handle Image Generation directly (free no-key classic endpoint)
     if (isImageMode && !image) {
       const cleanPrompt = stripTaskPrefix(rawText);
       if (!cleanPrompt) {
         return res.json({ reply: "Please describe the image you want to generate." });
       }
-      const imageUrl = buildFreeImageUrl(cleanPrompt);
-      return res.json({
-        reply: `Generated image for: ${cleanPrompt}`,
-        imageUrl,
-        model: "pollinations-classic",
-      });
+      try {
+        const img = await generateImage(cleanPrompt);
+        return res.json({
+          reply: `Generated image for: ${cleanPrompt}`,
+          imageUrl: img.imageUrl || null,
+          imageBase64: img.imageBase64 || null,
+          model: img.model,
+        });
+      } catch (imgErr) {
+        return res.status(502).json({
+          reply: "Image generation failed: " + imgErr.message,
+        });
+      }
     }
 
-    // Handle Video Generation cleanly (no free no-key MP4 API currently)
     if (isVideoMode && !image) {
       const cleanPrompt = stripTaskPrefix(rawText);
       if (!cleanPrompt) {
         return res.json({ reply: "Please describe the video scene you want to generate." });
       }
-      const imageUrl = buildFreeImageUrl(`${cleanPrompt}, cinematic wide shot still frame`);
-      return res.json({
-        reply:
-          `Live MP4 video generation needs a paid video API (Google Veo 3.1 starts at $0.05/sec; there is no free no-key MP4 API right now).\n` +
-          `Here is a generated preview frame for: ${cleanPrompt}`,
-        imageUrl,
-        model: "pollinations-classic-preview",
-      });
+      try {
+        const img = await generateImage(`${cleanPrompt}, cinematic wide shot still frame`);
+        return res.json({
+          reply:
+            `Live MP4 video generation needs a paid video API (Google Veo 3.1 starts at $0.05/sec; there is no free no-key MP4 API right now).\n` +
+            `Here is a generated preview frame for: ${cleanPrompt}`,
+          imageUrl: img.imageUrl || null,
+          imageBase64: img.imageBase64 || null,
+          model: img.model + "-preview",
+        });
+      } catch (imgErr) {
+        return res.status(502).json({
+          reply: "Preview frame generation failed: " + imgErr.message,
+        });
+      }
     }
 
     const parts = [];
