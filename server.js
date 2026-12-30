@@ -7,9 +7,20 @@ app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const MODEL_CHAIN = [
+  ...new Set(
+    [
+      process.env.GEMINI_MODEL,
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-helium",
+    ].filter(Boolean)
+  ),
+];
 
+const benchedUntil = new Map();
 const buildJobs = new Map();
 const JOB_TTL_MS = 15 * 60 * 1000;
 
@@ -64,49 +75,141 @@ function isHtmlBroken(html) {
   );
 }
 
-async function callGemini(parts) {
+function getOrderedModels() {
+  const now = Date.now();
+  const healthy = MODEL_CHAIN.filter((m) => (benchedUntil.get(m) || 0) <= now);
+  if (healthy.length > 0) return healthy;
+  return [...MODEL_CHAIN].sort(
+    (a, b) => (benchedUntil.get(a) || 0) - (benchedUntil.get(b) || 0)
+  );
+}
+
+function benchModel(model, ms) {
+  benchedUntil.set(model, Date.now() + ms);
+}
+
+function isFatalAuthError(status, message) {
+  return (
+    status === 401 ||
+    status === 403 ||
+    /api key not valid|api_key_invalid|permission denied/i.test(message || "")
+  );
+}
+
+function isTemporaryModelError(status, message) {
+  return (
+    [429, 500, 502, 503, 504].includes(status) ||
+    /high demand|overloaded|unavailable|resource_exhausted|quota|try again|timed out/i.test(
+      message || ""
+    )
+  );
+}
+
+async function callSingleModel(model, parts, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts }] }),
+      signal: controller.signal,
+    });
+
+    const rawText = await response.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      const err = new Error(`Invalid JSON from ${model} (HTTP ${response.status}).`);
+      err.status = response.status;
+      throw err;
+    }
+
+    if (!response.ok || data?.error) {
+      const err = new Error(
+        data?.error?.message || `Gemini API error on ${model} (HTTP ${response.status}).`
+      );
+      err.status = response.status;
+      throw err;
+    }
+
+    const candidateParts = data?.candidates?.[0]?.content?.parts || [];
+    const textParts = candidateParts
+      .filter((p) => typeof p.text === "string" && !p.thought)
+      .map((p) => p.text);
+    const text = (
+      textParts.length > 0
+        ? textParts.join("\n")
+        : candidateParts.map((p) => p.text || "").join("")
+    ).trim();
+
+    if (!text) {
+      const reason =
+        data?.promptFeedback?.blockReason ||
+        data?.candidates?.[0]?.finishReason ||
+        "empty response";
+      const err = new Error(`${model} returned no text (${reason}).`);
+      err.status = 502;
+      throw err;
+    }
+
+    return text;
+  } catch (err) {
+    if (err.name === "AbortError") {
+      const timeoutErr = new Error(`Timed out waiting for ${model}.`);
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGemini(parts, timeoutMs = 28000) {
   if (!GEMINI_API_KEY) {
     throw new Error("GEMINI_API_KEY is not set on Render.");
   }
 
-  const response = await fetch(`${GEMINI_URL}?key=${GEMINI_API_KEY}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts }],
-    }),
-  });
+  const models = getOrderedModels();
+  let lastError = null;
 
-  const rawText = await response.text();
-  let data = {};
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    throw new Error(`Invalid response from Gemini (HTTP ${response.status}).`);
+  for (const model of models) {
+    try {
+      const text = await callSingleModel(model, parts, timeoutMs);
+      console.log(`[Gemini] OK using ${model}`);
+      return { text, model };
+    } catch (err) {
+      lastError = err;
+      console.warn(`[Gemini] ${model} failed (${err.status || "err"}): ${err.message}`);
+
+      if (isFatalAuthError(err.status, err.message)) {
+        throw err;
+      }
+
+      if (err.status === 404) {
+        benchModel(model, 10 * 60 * 1000);
+        continue;
+      }
+
+      if (isTemporaryModelError(err.status, err.message)) {
+        const cooldownMs = err.status === 429 ? 60 * 1000 : 2 * 60 * 1000;
+        benchModel(model, cooldownMs);
+        continue;
+      }
+
+      continue;
+    }
   }
 
-  if (!response.ok || data?.error) {
-    throw new Error(data?.error?.message || `Gemini API error (HTTP ${response.status}).`);
+  const details = lastError?.message || "All models unavailable.";
+  if (isTemporaryModelError(lastError?.status, details)) {
+    throw new Error(`All Gemini models are temporarily busy. Please try again in a minute. (${details})`);
   }
-
-  const candidateParts = data?.candidates?.[0]?.content?.parts || [];
-  const textParts = candidateParts
-    .filter((p) => typeof p.text === "string" && !p.thought)
-    .map((p) => p.text);
-  const text = (textParts.length > 0
-    ? textParts.join("\n")
-    : candidateParts.map((p) => p.text || "").join("")
-  ).trim();
-
-  if (!text) {
-    const reason =
-      data?.promptFeedback?.blockReason ||
-      data?.candidates?.[0]?.finishReason ||
-      "empty response";
-    throw new Error(`Gemini returned no text (${reason}).`);
-  }
-
-  return text;
+  throw new Error(details);
 }
 
 async function runBuildJob(jobId, userPrompt) {
@@ -117,27 +220,29 @@ async function runBuildJob(jobId, userPrompt) {
     // 1. Plan app structure
     job.step = "planning";
     job.updatedAt = Date.now();
-    const plan = stripFences(
-      await callGemini([
+    const planRes = await callGemini(
+      [
         {
           text:
             "Return ONLY valid JSON with keys title, screens, coreFeatures, and stateKeys for this mobile web app. No explanation.\nRequest: " +
             userPrompt,
         },
-      ])
+      ],
+      20000
     );
+    const plan = stripFences(planRes.text);
 
     // 2. Generate complete single-file HTML/CSS/JS
     job.step = "generating";
     job.updatedAt = Date.now();
-    let html = extractHtml(
-      await callGemini([
+    const genRes = await callGemini(
+      [
         {
           text:
             "Build a complete, working, self-contained single-file index.html mobile app.\n" +
             "Rules:\n" +
             "- Inline ALL CSS in <style> and ALL JavaScript in <script>.\n" +
-            "- Include <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">.\n" +
+            '- Include <meta name="viewport" content="width=device-width, initial-scale=1.0">.\n' +
             "- Do NOT use external CDNs, fonts, or scripts so it works offline in Android WebView.\n" +
             "- Wrap any localStorage calls in try/catch.\n" +
             "- Clean, modern, touch-friendly mobile UI.\n" +
@@ -148,22 +253,28 @@ async function runBuildJob(jobId, userPrompt) {
             "\n\nUser request:\n" +
             userPrompt,
         },
-      ])
+      ],
+      30000
     );
+    let html = extractHtml(genRes.text);
+    job.model = genRes.model;
 
     // 3. Verify structure and auto-repair if incomplete
     job.step = "verifying";
     job.updatedAt = Date.now();
     if (isHtmlBroken(html)) {
-      html = extractHtml(
-        await callGemini([
+      const fixRes = await callGemini(
+        [
           {
             text:
               "Fix this incomplete or broken single-file HTML app so all tags close cleanly, CSS is inline, and all JavaScript buttons/state work with zero errors. Return ONLY raw HTML starting with <!DOCTYPE html> and ending with </html>:\n\n" +
               html,
           },
-        ])
+        ],
+        30000
       );
+      html = extractHtml(fixRes.text);
+      job.model = fixRes.model;
     }
 
     if (!html) {
@@ -183,6 +294,10 @@ async function runBuildJob(jobId, userPrompt) {
 
 app.get("/", (req, res) => {
   res.send("AURA AI Server by GV Tejesh is online!");
+});
+
+app.get("/health", (req, res) => {
+  res.json({ ok: true, models: MODEL_CHAIN, activeOrder: getOrderedModels() });
 });
 
 app.post("/chat", async (req, res) => {
@@ -206,8 +321,8 @@ app.post("/chat", async (req, res) => {
 
     parts.push({ text: userText });
 
-    const reply = await callGemini(parts);
-    res.json({ reply });
+    const result = await callGemini(parts, 28000);
+    res.json({ reply: result.text, model: result.model });
   } catch (err) {
     res.status(500).json({ reply: "Server error: " + err.message });
   }
@@ -228,6 +343,7 @@ app.post("/build-app", (req, res) => {
     step: "queued",
     html: null,
     error: null,
+    model: null,
     updatedAt: Date.now(),
   });
 
@@ -245,6 +361,7 @@ app.get("/build-status/:jobId", (req, res) => {
     step: job.step,
     html: job.html,
     error: job.error,
+    model: job.model,
   });
 });
 
@@ -259,8 +376,8 @@ app.post("/repair-app", async (req, res) => {
       return res.status(400).json({ error: "Missing html" });
     }
 
-    const fixed = extractHtml(
-      await callGemini([
+    const fixRes = await callGemini(
+      [
         {
           text:
             "Fix these runtime errors inside the single-file HTML app without removing features. Keep all CSS and JS inline with no external CDNs. Return ONLY raw HTML starting with <!DOCTYPE html> and ending with </html>.\n\nErrors:\n" +
@@ -268,14 +385,16 @@ app.post("/repair-app", async (req, res) => {
             "\n\nHTML:\n" +
             html,
         },
-      ])
+      ],
+      30000
     );
 
+    const fixed = extractHtml(fixRes.text);
     if (!fixed) {
       throw new Error("Repair returned empty HTML.");
     }
 
-    return res.json({ html: fixed });
+    return res.json({ html: fixed, model: fixRes.model });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Repair failed" });
   }
@@ -283,5 +402,5 @@ app.post("/repair-app", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`AURA AI server running on port ${PORT}`);
+  console.log(`AURA AI server running on port ${PORT} with models: ${MODEL_CHAIN.join(", ")}`);
 });
