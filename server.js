@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 
 const app = express();
 app.use(express.json({ limit: "15mb" }));
@@ -16,11 +17,11 @@ const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-// Verified Gemini API model IDs (Dec 2026)
+// Verified active Gemini API model IDs (Dec 2026) — lowercase thinkingLevel for REST v1beta
 const APP_CHAIN = [
-  { model: "gemini-helium", thinking: "LOW", timeoutMs: 42000 },
-  { model: "gemini-3.8-flash", thinking: "LOW", timeoutMs: 42000 },
-  { model: "gemini-3.5-flash-lite", thinking: "MEDIUM", timeoutMs: 38000 }
+  { model: "gemini-helium", thinking: "low", timeoutMs: 32000 },
+  { model: "gemini-3.8-flash", thinking: "low", timeoutMs: 28000 },
+  { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 25000 }
 ];
 const CHAT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
 const CHAT_FALLBACK_MODEL = "gemini-helium";
@@ -42,7 +43,7 @@ GOAL: Build polished, genuinely FUN, full-featured apps and arcade-quality games
 STRICT RULES:
 1. ZERO EXTERNAL DEPENDENCIES: No CDN scripts (no Three.js, Phaser, p5.js, Tailwind CDN, Google Fonts), no external images/audio, no fetch(). Everything must work 100% offline in Android WebView.
 2. ALL GAMES MUST USE 2D CANVAS (<canvas id="gameCanvas"></canvas> + getContext('2d')). Never use WebGL unless explicitly asked.
-3. FULL VISUAL QUALITY FOR GAMES (procedural Canvas 2D art, compact clean code ~220-450 lines):
+3. FULL VISUAL QUALITY FOR GAMES (procedural Canvas 2D art, compact clean code ~220-380 lines):
    - Always draw rich visuals on the VERY FIRST FRAME before any button is pressed (animated/ready preview scene!).
    - For CAR / RACING / DRIVING games:
      a) Sky/horizon or grass shoulders with parallax trees, bushes, streetlamps, clouds.
@@ -75,9 +76,16 @@ function isGamePrompt(prompt = "") {
   );
 }
 
+function expandShortGamePrompt(prompt = "") {
+  const clean = String(prompt || "").trim();
+  if (clean.split(/\s+/).length <= 2 && isGamePrompt(clean)) {
+    return `Build a complete, playable 2D ${clean} arcade game on HTML5 Canvas with rich scenery, scrolling road or arena, detailed player sprite, moving obstacles/enemies, collectibles, particle effects, score/speed/lives HUD, Start screen, Game Over + Play Again button, mobile touch buttons, and keyboard controls. Keep code clean and compact (~220-340 lines).`;
+  }
+  return clean;
+}
+
 function isAppBuildRequest(prompt = "") {
   const p = String(prompt || "").trim();
-  // Do not hijack informational questions into App Builder
   if (/^(what|why|how|who|when|where|which|explain|list|best|top|compare|tell me about)\b/i.test(p) && !/\b(build|create|make|code|generate)\b/i.test(p)) {
     return false;
   }
@@ -176,7 +184,7 @@ function normalizeHistory(rawHistory = []) {
     const role = item?.role === "assistant" || item?.role === "model" ? "model" : "user";
     const txt = String(item?.text || item?.content || "").trim();
     if (!txt) continue;
-    if (cleaned.length === 0 && role === "model") continue; // Gemini expects user turn first
+    if (cleaned.length === 0 && role === "model") continue;
     if (cleaned.length > 0 && cleaned[cleaned.length - 1].role === role) {
       cleaned[cleaned.length - 1].parts[0].text += "\n" + txt.slice(0, 2000);
     } else {
@@ -212,7 +220,7 @@ async function callGenerateContent({
   maxOutputTokens,
   thinkingLevel,
   responseModalities,
-  timeoutMs = 42000,
+  timeoutMs = 32000,
   retries = 0
 }) {
   if (!GEMINI_API_KEY) {
@@ -249,7 +257,7 @@ async function callGenerateContent({
         const info = buildErrorInfo(res.status, rawText, model);
         const err = new Error(info.message);
         err.httpStatus = info.status;
-        // Do NOT waste time retrying 429/402/404/400 — fail fast to fallback model
+        // Fail fast on 429/402/404/400 so fallback model starts immediately
         if ((res.status === 500 || res.status === 503) && attempt < retries) {
           lastErr = err;
           await new Promise((r) => setTimeout(r, 900));
@@ -280,15 +288,16 @@ async function callGenerateContent({
   throw lastErr || new Error(`Gemini ${model} failed.`);
 }
 
-async function generateAppHtml(userParts, chain = APP_CHAIN) {
+async function generateAppHtml(userParts, chain = APP_CHAIN, onStatus = null) {
   let lastErr = null;
   for (const cfg of chain) {
     try {
+      if (onStatus) onStatus(`Building with ${cfg.model}`);
       const result = await callGenerateContent({
         model: cfg.model,
         systemText: APP_BUILDER_SYSTEM,
         contents: [{ role: "user", parts: userParts }],
-        maxOutputTokens: 32768,
+        maxOutputTokens: 20480,
         thinkingLevel: cfg.thinking,
         timeoutMs: cfg.timeoutMs,
         retries: 0
@@ -297,28 +306,29 @@ async function generateAppHtml(userParts, chain = APP_CHAIN) {
       if (!html) throw new Error(`Model ${cfg.model} returned empty HTML.`);
       return { html, modelUsed: cfg.model, finishReason: result.finishReason };
     } catch (err) {
-      console.warn(`[AppBuilder] ${cfg.model} failed fast:`, err.message);
+      console.warn(`[AppBuilder] ${cfg.model} failed:`, err.message);
       lastErr = err;
     }
   }
   throw lastErr || new Error("All app builder models failed.");
 }
 
-async function buildAndValidateApp(prompt, attachments = []) {
+async function buildAndValidateApp(prompt, attachments = [], onStatus = null) {
   const startedAt = Date.now();
-  const userParts = buildUserParts(prompt, attachments);
-  let { html, modelUsed, finishReason } = await generateAppHtml(userParts, APP_CHAIN);
-  let issues = findHtmlIssues(prompt, html, finishReason);
+  const effectivePrompt = expandShortGamePrompt(prompt);
+  const userParts = buildUserParts(effectivePrompt, attachments);
+  let { html, modelUsed, finishReason } = await generateAppHtml(userParts, APP_CHAIN, onStatus);
+  let issues = findHtmlIssues(effectivePrompt, html, finishReason);
   let repaired = false;
 
-  // Auto-repair only when critical checks failed AND enough time budget remains
   const elapsedMs = Date.now() - startedAt;
-  if (issues.length > 0 && elapsedMs < 35000) {
+  if (issues.length > 0 && elapsedMs < 30000) {
     repaired = true;
+    if (onStatus) onStatus("Checking & refining visuals");
     const repairText = [
-      `Original user request:\n${prompt}`,
-      `The previous HTML failed these checks:\n- ${issues.join("\n- ")}`,
-      `Rewrite ONE complete, rich, self-contained HTML5 document (<!DOCTYPE html> ... </html>). Ensure games visibly draw environment, track/arena, player sprite, obstacles, HUD, Start + Game Over screens on Canvas 2D on the VERY FIRST FRAME, zero external URLs, zero ctx.roundRect().`,
+      `Original user request:\n${effectivePrompt}`,
+      `Fix these issues:\n- ${issues.join("\n- ")}`,
+      `Return ONE complete self-contained HTML5 document (<!DOCTYPE html> ... </html>) with rich Canvas 2D visuals drawn on the very first frame, zero external URLs, zero ctx.roundRect().`,
       `Previous HTML (first 10000 chars):\n${html.slice(0, 10000)}`
     ].join("\n\n");
 
@@ -326,14 +336,15 @@ async function buildAndValidateApp(prompt, attachments = []) {
       const fixed = await generateAppHtml(
         [{ text: repairText }],
         [
-          { model: "gemini-helium", thinking: "LOW", timeoutMs: 30000 },
-          { model: "gemini-3.5-flash-lite", thinking: "MEDIUM", timeoutMs: 28000 }
-        ]
+          { model: "gemini-helium", thinking: "low", timeoutMs: 26000 },
+          { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 22000 }
+        ],
+        onStatus
       );
       if (fixed.html && fixed.html.length >= html.length * 0.6) {
         html = fixed.html;
         modelUsed = fixed.modelUsed;
-        issues = findHtmlIssues(prompt, html, fixed.finishReason);
+        issues = findHtmlIssues(effectivePrompt, html, fixed.finishReason);
       }
     } catch (repairErr) {
       console.warn("[AppBuilder] Repair skipped:", repairErr.message);
@@ -344,7 +355,17 @@ async function buildAndValidateApp(prompt, attachments = []) {
   return { html, modelUsed, repaired, elapsedSec, remainingIssues: issues };
 }
 
-// Health check (used to warm up Render during splash screen)
+// Background job store (avoids single-request HTTP timeouts)
+const buildJobs = new Map();
+
+function pruneOldBuildJobs() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [id, job] of buildJobs.entries()) {
+    if (job.startedAt < cutoff) buildJobs.delete(id);
+  }
+}
+
+// Health check (also warms up Render during splash screen)
 app.get("/", (req, res) => {
   res.json({
     ok: true,
@@ -361,7 +382,67 @@ app.get("/health", (req, res) => {
   res.json({ ok: true, apiKeyConfigured: Boolean(GEMINI_API_KEY) });
 });
 
-// Fast App Builder endpoint (accepts optional attachments)
+// Async job-polling App Builder endpoints
+app.post("/build-app-start", (req, res) => {
+  pruneOldBuildJobs();
+  const prompt = String(req.body?.prompt || req.body?.message || "").trim();
+  const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+  if (!prompt && attachments.length === 0) {
+    return res.status(400).json({ error: "Missing 'prompt'." });
+  }
+
+  const jobId = crypto.randomUUID();
+  const job = {
+    state: "running",
+    status: "Starting app builder",
+    startedAt: Date.now(),
+    result: null,
+    error: ""
+  };
+  buildJobs.set(jobId, job);
+
+  (async () => {
+    try {
+      const built = await buildAndValidateApp(
+        prompt || "Build an interactive app based on the attached file.",
+        attachments,
+        (st) => { job.status = st; }
+      );
+      job.state = "done";
+      job.status = "Ready";
+      job.result = {
+        ...built,
+        isApp: true,
+        reply: built.repaired
+          ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
+          : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
+      };
+    } catch (err) {
+      console.error("[/build-app-start job]", err);
+      job.state = "error";
+      job.error = err.message || "App build failed.";
+    }
+  })();
+
+  return res.json({ jobId, state: job.state, status: job.status });
+});
+
+app.get("/build-app-status/:jobId", (req, res) => {
+  const job = buildJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ state: "error", error: "Build job expired or server restarted. Try again." });
+  }
+  const elapsedSec = ((Date.now() - job.startedAt) / 1000).toFixed(1);
+  if (job.state === "done") {
+    return res.json({ state: "done", elapsedSec, ...job.result });
+  }
+  if (job.state === "error") {
+    return res.json({ state: "error", elapsedSec, error: job.error });
+  }
+  return res.json({ state: "running", elapsedSec, status: job.status });
+});
+
+// Synchronous fallback App Builder endpoint
 app.post("/build-app", async (req, res) => {
   try {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
@@ -387,7 +468,7 @@ app.post("/build-app", async (req, res) => {
 app.post("/repair-app", async (req, res) => {
   try {
     const startedAt = Date.now();
-    const prompt = String(req.body?.prompt || "Fix the game/app").trim();
+    const prompt = expandShortGamePrompt(String(req.body?.prompt || "Fix the game/app").trim());
     const brokenHtml = String(req.body?.html || "").trim();
     const runtimeError = String(req.body?.error || "Missing game visuals or only controls visible on canvas").trim();
 
@@ -422,7 +503,7 @@ app.post("/repair-app", async (req, res) => {
   }
 });
 
-// Fast Chat endpoint with attachments + auto-routing for app/game build requests
+// Chat endpoint with attachments + auto-routing for app/game build requests
 app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || req.body?.prompt || "").trim();
@@ -458,7 +539,7 @@ app.post("/chat", async (req, res) => {
         systemText: CHAT_SYSTEM,
         contents,
         maxOutputTokens: 4096,
-        thinkingLevel: attachments.length > 0 ? "LOW" : "MINIMAL",
+        thinkingLevel: attachments.length > 0 ? "low" : "minimal",
         timeoutMs: 30000,
         retries: 0
       });
@@ -470,7 +551,7 @@ app.post("/chat", async (req, res) => {
         systemText: CHAT_SYSTEM,
         contents,
         maxOutputTokens: 4096,
-        thinkingLevel: "LOW",
+        thinkingLevel: "low",
         timeoutMs: 35000,
         retries: 0
       });
