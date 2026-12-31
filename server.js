@@ -1,7 +1,7 @@
 const express = require("express");
 
 const app = express();
-app.use(express.json({ limit: "12mb" }));
+app.use(express.json({ limit: "15mb" }));
 
 // Zero-dependency CORS middleware
 app.use((req, res, next) => {
@@ -16,77 +16,79 @@ const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-// Verified Gemini API models (Dec 2026)
-const APP_PRIMARY_MODEL = "gemini-helium";
-const APP_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+// Verified Gemini API model IDs (Dec 2026)
+const APP_CHAIN = [
+  { model: "gemini-helium", thinking: "LOW", timeoutMs: 42000 },
+  { model: "gemini-3.8-flash", thinking: "LOW", timeoutMs: 42000 },
+  { model: "gemini-3.5-flash-lite", thinking: "MEDIUM", timeoutMs: 38000 }
+];
 const CHAT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
 const CHAT_FALLBACK_MODEL = "gemini-helium";
-const IMAGE_MODEL = "gemini-3.1-flash-image";     // Paid tier only
-const VIDEO_MODEL = "gemini-omni-1.2-flash";      // Paid tier only (replaces shut-down Veo 3.1 Preview)
+const IMAGE_MODEL = "gemini-3.1-flash-image"; // Paid tier only
+const VIDEO_MODEL = "gemini-omni-1.2-flash";  // Paid tier only
 
 const CHAT_SYSTEM = `
-You are Aura AI, a helpful, concise, accurate assistant inside an Android app built by GV Tejesh.
-Format responses clearly with plain readable text (avoid broken markdown tables or giant raw code dumps unless asked).
-If the user asks for an image or video directly in chat, briefly tell them to switch to the Image or Video tab at the top.
+You are Aura AI, a helpful, concise, accurate assistant inside an Android app.
+Analyze attached images, PDFs, or text/code files carefully whenever provided.
+Format responses clearly with plain readable text. Avoid giant raw code dumps unless asked.
+If the user asks for an image or video directly in chat, briefly tell them to switch to the Image or Video tab.
 `.trim();
 
 const APP_BUILDER_SYSTEM = `
-You are Aura App Builder. Output ONLY ONE complete, runnable, self-contained HTML5 document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no commentary before or after the HTML.
+You are Aura App Builder. Output ONLY ONE complete, runnable, self-contained HTML5 document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no explanations outside the HTML.
 
-CRITICAL RENDERING RULES (NEVER VIOLATE):
-1. ZERO EXTERNAL DEPENDENCIES: No CDN scripts (NO Three.js, Phaser, p5.js, Tailwind CDN, React CDN, Google Fonts), no external images (<img src="http...">), no external audio, and no fetch() calls. Everything must work 100% offline inside Android WebView.
-2. GAMES & VISUAL APPS MUST USE 2D CANVAS: Use <canvas id="gameCanvas"></canvas> with getContext('2d'). Do NOT use WebGL unless the user explicitly asks for WebGL, and even then avoid external libraries.
-3. DRAW EVERYTHING PROCEDURALLY: Draw detailed visuals with Canvas 2D shapes, gradients, shadows, and patterns. Never build a game that shows only buttons!
-   - For ANY car/racing/driving game, you MUST visibly draw:
-     a) Environment: green grass/terrain shoulders, parallax trees, bushes, buildings/light poles, or sky/horizon.
-     b) Road/track: scrolling asphalt surface, lane dividers, red-white curbs/shoulders, and road edges.
-     c) Player car: drop shadow, metallic chassis/body gradient, roof/windshield, 4 visible wheels, headlights, taillights, and subtle steering tilt.
-     d) Traffic/obstacles/collectibles: oncoming/slower cars in varied colors, cones/barriers, or coins/boosters with real collision detection and restart flow.
-     e) HUD: speed (km/h), score/distance, lives/health, and crisp game-over + restart button.
-   - For any other game (runner, shooter, snake, flappy, cricket, etc.), visibly draw the background, player sprite, enemies/targets, effects, and score HUD on the canvas.
-4. GUARANTEED CANVAS SIZE & LAYERING:
-   - html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
-   - Canvas CSS: display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0;
-   - Controls overlay CSS: position: fixed; inset: 0; z-index: 10; pointer-events: none; (individual buttons MUST have pointer-events: auto;). Never cover the center of the road/screen with opaque panels!
-   - Write a resizeCanvas() helper reading:
+GOAL: Build polished, genuinely FUN, full-featured apps and arcade-quality games — NEVER minimal toy demos, NEVER static buttons over an empty box, NEVER calculator-like cards when the user asks for a game.
+
+STRICT RULES:
+1. ZERO EXTERNAL DEPENDENCIES: No CDN scripts (no Three.js, Phaser, p5.js, Tailwind CDN, Google Fonts), no external images/audio, no fetch(). Everything must work 100% offline in Android WebView.
+2. ALL GAMES MUST USE 2D CANVAS (<canvas id="gameCanvas"></canvas> + getContext('2d')). Never use WebGL unless explicitly asked.
+3. FULL VISUAL QUALITY FOR GAMES (procedural Canvas 2D art, compact clean code ~220-450 lines):
+   - Always draw rich visuals on the VERY FIRST FRAME before any button is pressed (animated/ready preview scene!).
+   - For CAR / RACING / DRIVING games:
+     a) Sky/horizon or grass shoulders with parallax trees, bushes, streetlamps, clouds.
+     b) Scrolling asphalt road with lane markings, red-white curbs, and clear edges.
+     c) Detailed player car: shadow, gradient body, windshield/roof, 4 wheels, headlights, taillights, steering tilt, exhaust/boost sparks.
+     d) Multiple varied traffic/opponent cars, barriers/cones, coins/nitro pickups, smooth collisions, particles on crash.
+     e) Speed (km/h), score/distance, lives/best score HUD, Start button overlay, and Game Over + Play Again overlay.
+   - For SHOOTER / SPACE / RUNNER / SNAKE / FLAPPY / SPORTS / ARCADE games:
+     Draw rich background/environment, detailed player sprite, enemies/obstacles/projectiles, hit particles/explosions, score/lives/high-score HUD, Start + Game Over/Restart screens.
+   - Add simple Web Audio API sound effects (unlocked safely on first touch with try/catch + mute toggle).
+   - Save high score safely inside try/catch with localStorage.
+4. GUARANTEED CANVAS SIZING & TOUCH LAYERING:
+   - html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none; }
+   - Canvas: display:block; position:fixed; inset:0; width:100vw; height:100vh; z-index:0;
+   - Controls overlay: position:fixed; inset:0; z-index:10; pointer-events:none; (buttons use pointer-events:auto). Place translucent buttons near bottom corners so the center playfield stays clear!
+   - Write resizeCanvas() reading:
        var w = Math.max(window.innerWidth || 0, document.documentElement.clientWidth || 0, 320);
        var h = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0, 480);
-     Set dpr = Math.min(window.devicePixelRatio || 1, 2); set canvas.width = Math.floor(w * dpr); canvas.height = Math.floor(h * dpr); set canvas.style.width = w + 'px'; set canvas.style.height = h + 'px'; and ctx.setTransform(dpr, 0, 0, dpr, 0, 0).
-   - Call resizeCanvas() on load, DOMContentLoaded, window resize, AND inside the animation loop if canvas.width === 0 || canvas.height === 0.
-5. DRAW ON THE VERY FIRST FRAME: Immediately render the full road, scenery, player car, and initial obstacles as soon as the page loads BEFORE the user taps any button or Start control. Never leave an empty canvas behind buttons.
-6. MOBILE + DESKTOP CONTROLS:
-   - Bind pointerdown/pointerup/pointercancel, touchstart/touchend/touchcancel ({ passive: false } with e.preventDefault()), mousedown/mouseup/mouseleave, AND keyboard Arrow keys / WASD on every control button.
-   - Keep touch buttons translucent, rounded, and anchored near the bottom left (steer left/right) and bottom right (brake/accelerate) so the track stays clear.
-7. ANDROID WEBVIEW COMPATIBILITY:
-   - Do NOT use ctx.roundRect() (it fails on older WebViews); write a small drawRoundRect(ctx, x, y, w, h, r) helper using moveTo/lineTo/arcTo.
-   - Avoid experimental browser APIs. Wrap any localStorage usage in try/catch.
-8. VISIBLE ERROR TRAP:
-   - Include a lightweight window.onerror and unhandledrejection handler that renders a small fixed red banner at the top showing the JS error message and line number if anything fails at runtime.
-9. NON-GAME UTILITY APPS (calculators, trackers, notes, forms, etc.):
-   - Use a clean white background (#FFFFFF), dark readable text (#111827), crisp borders/cards, responsive mobile-first layout, and real working interactivity.
+     Scale with dpr = Math.min(window.devicePixelRatio || 1, 2), set canvas.width/height & style width/height, ctx.setTransform(dpr,0,0,dpr,0,0).
+     Run on load, DOMContentLoaded, resize, AND inside loop if canvas.width === 0 || canvas.height === 0.
+5. CONTROLS: Bind pointerdown/pointerup/pointercancel, touchstart/touchend/touchcancel ({passive:false} with e.preventDefault()), mousedown/mouseup/mouseleave, AND keyboard Arrow/WASD keys.
+6. WEBVIEW SAFETY: Do NOT use ctx.roundRect() (use a small arcTo helper). Wrap localStorage and AudioContext in try/catch. Include a tiny window.onerror banner so runtime bugs show clearly.
+7. UTILITY / NON-GAME APPS (calculator, tracker, notes, quiz, dashboard): Clean #FFFFFF white background, dark readable text (#111827), crisp cards, full working interactivity.
+8. If an attachment (sketch image, PDF, or code file) is provided, use it directly as your design/code reference.
 `.trim();
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function isGamePrompt(prompt = "") {
-  return /\b(game|car|race|racing|drive|driving|drift|runner|shooter|snake|flappy|arcade|bike|truck|bus|highway|plane|space|platformer|tetris|pong|cricket|football|soccer|obstacle|dodger|sim|simulator)\b/i.test(
+  return /\b(game|car|race|racing|drive|driving|drift|runner|endless|shooter|space\s*invader|snake|flappy|arcade|bike|truck|bus|highway|plane|jet|platformer|tetris|pong|breakout|brick|cricket|football|soccer|zombie|obstacle|dodger|maze|jump|mario|fighting|fps|sim|simulator|tic[- ]?tac[- ]?toe|chess|ludo|puzzle)\b/i.test(
     prompt
   );
 }
 
 function isAppBuildRequest(prompt = "") {
-  const hasAction = /\b(build|create|make|generate|develop|code|design)\b/i.test(prompt);
-  const hasTarget = /\b(app|application|mini[- ]?app|game|calculator|website|web\s*app|webpage|dashboard|tracker|timer|stopwatch|clock|to[- ]?do|quiz|car game|racing game|snake|flappy|tetris|pong|tic[- ]?tac[- ]?toe)\b/i.test(
-    prompt
-  );
-  return hasAction && hasTarget;
+  const p = String(prompt || "").trim();
+  // Do not hijack informational questions into App Builder
+  if (/^(what|why|how|who|when|where|which|explain|list|best|top|compare|tell me about)\b/i.test(p) && !/\b(build|create|make|code|generate)\b/i.test(p)) {
+    return false;
+  }
+  const hasAction = /\b(build|create|make|generate|develop|code|design|give me)\b/i.test(p);
+  const hasTarget = /\b(app|application|mini[- ]?app|game|calculator|website|web\s*app|webpage|dashboard|tracker|timer|stopwatch|clock|to[- ]?do|quiz|car|racing|snake|flappy|tetris|pong|shooter|runner|cricket|tic[- ]?tac[- ]?toe)\b/i.test(p);
+  const standaloneGame = isGamePrompt(p) && p.split(/\s+/).length <= 12;
+  return (hasAction && hasTarget) || standaloneGame;
 }
 
 function extractHtmlDocument(raw = "") {
   let s = String(raw || "").trim();
-  // Remove leading/trailing markdown code fences if present
   s = s.replace(/^```(?:html|htm)?\s*/i, "").replace(/\s*```$/i, "").trim();
   const start = s.search(/<!doctype\s+html|<html[\s>]/i);
   if (start !== -1) s = s.slice(start);
@@ -98,50 +100,90 @@ function extractHtmlDocument(raw = "") {
 function findHtmlIssues(prompt, html, finishReason = "") {
   const issues = [];
   if (finishReason === "MAX_TOKENS") {
-    issues.push("Output was truncated (hit MAX_TOKENS). Produce tighter, complete code ending with </html>.");
+    issues.push("Output was truncated (MAX_TOKENS). Write complete, concise code ending with </html>.");
   }
   if (!/<html[\s>]/i.test(html) || !/<\/html>/i.test(html)) {
-    issues.push("HTML document is incomplete or missing <html> / </html> tags.");
+    issues.push("HTML document is incomplete (missing <html> or </html>).");
   }
-  if (!/<body[\s>]/i.test(html)) {
-    issues.push("Missing <body> element.");
-  }
+  if (!/<body[\s>]/i.test(html)) issues.push("Missing <body>.");
   if (/<script[^>]+src\s*=\s*["']https?:\/\//i.test(html)) {
-    issues.push("Contains external <script src=...> CDN URL which is blocked in Android WebView.");
+    issues.push("Contains external <script src=...> CDN URL blocked in WebView.");
   }
   if (/<img[^>]+src\s*=\s*["']https?:\/\//i.test(html)) {
-    issues.push("Contains external <img src=...> URL which fails offline in WebView.");
+    issues.push("Contains external <img src=...> URL.");
   }
   if (/<link[^>]+href\s*=\s*["']https?:\/\//i.test(html)) {
-    issues.push("Contains external <link href=...> stylesheet/font URL which fails offline.");
+    issues.push("Contains external <link href=...> URL.");
   }
   if (/\.roundRect\s*\(/i.test(html)) {
-    issues.push("Uses ctx.roundRect() which can crash older Android WebViews; replace with custom arcTo helper.");
+    issues.push("Uses ctx.roundRect(); replace with classic moveTo/lineTo/arcTo helper.");
   }
-
   if (isGamePrompt(prompt)) {
-    if (!/<canvas[\s>]/i.test(html)) {
-      issues.push("Game is missing a <canvas> element.");
-    }
+    if (!/<canvas[\s>]/i.test(html)) issues.push("Game is missing a <canvas> element.");
     if (!/getContext\s*\(\s*['"]2d['"]\s*\)/i.test(html)) {
-      issues.push("Game must use Canvas 2D via getContext('2d').");
+      issues.push("Game must use Canvas 2D getContext('2d').");
     }
     if (/getContext\s*\(\s*['"](?:webgl|webgl2|experimental-webgl)['"]/i.test(html)) {
-      issues.push("Game uses WebGL instead of Canvas 2D (WebGL can render blank on Android emulators). Rewrite using Canvas 2D.");
+      issues.push("Game uses WebGL instead of Canvas 2D; rewrite in Canvas 2D.");
     }
     if (!/requestAnimationFrame/i.test(html)) {
-      issues.push("Game is missing a requestAnimationFrame animation loop.");
+      issues.push("Game is missing requestAnimationFrame loop.");
     }
     const drawMatches = html.match(
       /\b(fillRect|strokeRect|arc|ellipse|lineTo|quadraticCurveTo|bezierCurveTo|createLinearGradient|createRadialGradient|fillText)\s*\(/g
     );
-    if (!drawMatches || drawMatches.length < 4) {
-      issues.push(
-        "Insufficient Canvas 2D drawing commands—must visibly draw the scenery, track/road, player vehicle/sprite, obstacles, and HUD."
-      );
+    if (!drawMatches || drawMatches.length < 6) {
+      issues.push("Insufficient Canvas 2D drawing commands—must draw scenery, player sprite, obstacles, and HUD.");
+    }
+    if (html.length < 2200) {
+      issues.push("Game HTML is too minimal—build a full playable game with environment, sprites, collisions, HUD, and Start/Game Over screens.");
     }
   }
   return issues;
+}
+
+function buildUserParts(text, attachments = []) {
+  const parts = [];
+  if (Array.isArray(attachments)) {
+    for (const att of attachments.slice(0, 3)) {
+      if (!att) continue;
+      const name = String(att.name || "attachment").slice(0, 120);
+      const mimeType = String(att.mimeType || "").trim();
+      if (att.textContent) {
+        parts.push({
+          text: `[Attached file: ${name}]\n${String(att.textContent).slice(0, 30000)}`
+        });
+      } else if (att.base64 && (mimeType.startsWith("image/") || mimeType === "application/pdf")) {
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: String(att.base64)
+          }
+        });
+        parts.push({ text: `[Attached file name: ${name}]` });
+      }
+    }
+  }
+  parts.push({
+    text: text || "Please analyze the attached file(s)."
+  });
+  return parts;
+}
+
+function normalizeHistory(rawHistory = []) {
+  const cleaned = [];
+  for (const item of rawHistory.slice(-10)) {
+    const role = item?.role === "assistant" || item?.role === "model" ? "model" : "user";
+    const txt = String(item?.text || item?.content || "").trim();
+    if (!txt) continue;
+    if (cleaned.length === 0 && role === "model") continue; // Gemini expects user turn first
+    if (cleaned.length > 0 && cleaned[cleaned.length - 1].role === role) {
+      cleaned[cleaned.length - 1].parts[0].text += "\n" + txt.slice(0, 2000);
+    } else {
+      cleaned.push({ role, parts: [{ text: txt.slice(0, 2500) }] });
+    }
+  }
+  return cleaned;
 }
 
 function buildErrorInfo(status, rawText, model) {
@@ -154,16 +196,25 @@ function buildErrorInfo(status, rawText, model) {
   if (status === 402 || /billing|payment required|credit|not available.*free/i.test(message)) {
     return {
       status: 402,
-      message: `Model ${model} requires a paid Gemini API key with billing enabled in Google AI Studio. (${message.slice(0, 200)})`
+      message: `Model ${model} requires a paid Gemini API key with billing enabled. (${message.slice(0, 180)})`
     };
   }
   if (status === 429) {
-    return { status: 429, message: `Rate limit hit on ${model}. Wait a few seconds and retry.` };
+    return { status: 429, message: `Rate limit hit on ${model}. Switching / wait a moment and retry.` };
   }
-  return { status: status || 502, message: `Gemini ${model} error (${status}): ${message.slice(0, 260)}` };
+  return { status: status || 502, message: `Gemini ${model} error (${status}): ${message.slice(0, 240)}` };
 }
 
-async function callGenerateContent({ model, systemText, contents, maxOutputTokens, thinkingLevel, responseModalities, timeoutMs = 95000 }) {
+async function callGenerateContent({
+  model,
+  systemText,
+  contents,
+  maxOutputTokens,
+  thinkingLevel,
+  responseModalities,
+  timeoutMs = 42000,
+  retries = 0
+}) {
   if (!GEMINI_API_KEY) {
     const err = new Error("GEMINI_API_KEY is not configured in Render environment variables.");
     err.httpStatus = 500;
@@ -176,15 +227,12 @@ async function callGenerateContent({ model, systemText, contents, maxOutputToken
   if (responseModalities) generationConfig.responseModalities = responseModalities;
 
   const body = { contents, generationConfig };
-  if (systemText) {
-    body.systemInstruction = { parts: [{ text: systemText }] };
-  }
+  if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
 
   const url = `${API_BASE}/models/${encodeURIComponent(model)}:generateContent`;
-  let lastError = null;
+  let lastErr = null;
 
-  // Retry once on transient 429/500/503 demand errors
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -201,9 +249,10 @@ async function callGenerateContent({ model, systemText, contents, maxOutputToken
         const info = buildErrorInfo(res.status, rawText, model);
         const err = new Error(info.message);
         err.httpStatus = info.status;
-        if ((res.status === 429 || res.status === 500 || res.status === 503) && attempt === 0) {
-          lastError = err;
-          await sleep(1800);
+        // Do NOT waste time retrying 429/402/404/400 — fail fast to fallback model
+        if ((res.status === 500 || res.status === 503) && attempt < retries) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 900));
           continue;
         }
         throw err;
@@ -218,93 +267,93 @@ async function callGenerateContent({ model, systemText, contents, maxOutputToken
         .join("\n")
         .trim();
 
-      return {
-        text,
-        parts,
-        finishReason: candidate?.finishReason || ""
-      };
+      return { text, parts, finishReason: candidate?.finishReason || "" };
     } catch (e) {
-      lastError = e;
-      if (attempt === 0 && !e.httpStatus) {
-        await sleep(1200);
+      lastErr = e;
+      if (attempt < retries && !e.httpStatus) {
+        await new Promise((r) => setTimeout(r, 700));
         continue;
       }
       throw e;
     }
   }
-  throw lastError || new Error(`Gemini ${model} failed.`);
+  throw lastErr || new Error(`Gemini ${model} failed.`);
 }
 
-async function generateAppHtml(userPrompt, preferredThinking = "MEDIUM") {
-  const attempts = [
-    { model: APP_PRIMARY_MODEL, thinking: preferredThinking },
-    { model: APP_FALLBACK_MODEL, thinking: "HIGH" }
-  ];
-
+async function generateAppHtml(userParts, chain = APP_CHAIN) {
   let lastErr = null;
-  for (const cfg of attempts) {
+  for (const cfg of chain) {
     try {
       const result = await callGenerateContent({
         model: cfg.model,
         systemText: APP_BUILDER_SYSTEM,
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        maxOutputTokens: 16384,
+        contents: [{ role: "user", parts: userParts }],
+        maxOutputTokens: 32768,
         thinkingLevel: cfg.thinking,
-        timeoutMs: 100000
+        timeoutMs: cfg.timeoutMs,
+        retries: 0
       });
       const html = extractHtmlDocument(result.text);
       if (!html) throw new Error(`Model ${cfg.model} returned empty HTML.`);
       return { html, modelUsed: cfg.model, finishReason: result.finishReason };
     } catch (err) {
-      console.warn(`[AppBuilder] ${cfg.model} failed:`, err.message);
+      console.warn(`[AppBuilder] ${cfg.model} failed fast:`, err.message);
       lastErr = err;
     }
   }
   throw lastErr || new Error("All app builder models failed.");
 }
 
-async function buildAndValidateApp(prompt) {
-  let { html, modelUsed, finishReason } = await generateAppHtml(prompt, "MEDIUM");
+async function buildAndValidateApp(prompt, attachments = []) {
+  const startedAt = Date.now();
+  const userParts = buildUserParts(prompt, attachments);
+  let { html, modelUsed, finishReason } = await generateAppHtml(userParts, APP_CHAIN);
   let issues = findHtmlIssues(prompt, html, finishReason);
   let repaired = false;
 
-  // Automatic single self-repair pass if canvas, draw commands, or offline rules failed
-  if (issues.length > 0) {
+  // Auto-repair only when critical checks failed AND enough time budget remains
+  const elapsedMs = Date.now() - startedAt;
+  if (issues.length > 0 && elapsedMs < 35000) {
     repaired = true;
-    const repairPrompt = [
+    const repairText = [
       `Original user request:\n${prompt}`,
       `The previous HTML failed these checks:\n- ${issues.join("\n- ")}`,
-      `Rewrite ONE complete, self-contained HTML5 document (<!DOCTYPE html> ... </html>) that fixes every issue above. Ensure every game element (environment, road/track, player car/character, traffic/obstacles, HUD) is visibly drawn procedurally on a full-screen 2D <canvas> on the VERY FIRST FRAME before any user input, with zero external dependencies and zero runtime errors.`,
-      `Previous broken HTML (first 12000 chars):\n${html.slice(0, 12000)}`
+      `Rewrite ONE complete, rich, self-contained HTML5 document (<!DOCTYPE html> ... </html>). Ensure games visibly draw environment, track/arena, player sprite, obstacles, HUD, Start + Game Over screens on Canvas 2D on the VERY FIRST FRAME, zero external URLs, zero ctx.roundRect().`,
+      `Previous HTML (first 10000 chars):\n${html.slice(0, 10000)}`
     ].join("\n\n");
 
-    const fixed = await generateAppHtml(repairPrompt, "HIGH");
-    html = fixed.html;
-    modelUsed = fixed.modelUsed;
-    issues = findHtmlIssues(prompt, html, fixed.finishReason);
+    try {
+      const fixed = await generateAppHtml(
+        [{ text: repairText }],
+        [
+          { model: "gemini-helium", thinking: "LOW", timeoutMs: 30000 },
+          { model: "gemini-3.5-flash-lite", thinking: "MEDIUM", timeoutMs: 28000 }
+        ]
+      );
+      if (fixed.html && fixed.html.length >= html.length * 0.6) {
+        html = fixed.html;
+        modelUsed = fixed.modelUsed;
+        issues = findHtmlIssues(prompt, html, fixed.finishReason);
+      }
+    } catch (repairErr) {
+      console.warn("[AppBuilder] Repair skipped:", repairErr.message);
+    }
   }
 
-  return {
-    html,
-    modelUsed,
-    repaired,
-    remainingIssues: issues
-  };
+  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  return { html, modelUsed, repaired, elapsedSec, remainingIssues: issues };
 }
 
-// Health check
+// Health check (used to warm up Render during splash screen)
 app.get("/", (req, res) => {
   res.json({
     ok: true,
     service: "aura-ai-server",
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
-    models: {
-      appPrimary: APP_PRIMARY_MODEL,
-      appFallback: APP_FALLBACK_MODEL,
-      chatPrimary: CHAT_PRIMARY_MODEL,
-      image: IMAGE_MODEL,
-      video: VIDEO_MODEL
-    }
+    appChain: APP_CHAIN.map((c) => `${c.model}:${c.thinking}`),
+    chatPrimary: CHAT_PRIMARY_MODEL,
+    image: IMAGE_MODEL,
+    video: VIDEO_MODEL
   });
 });
 
@@ -312,19 +361,21 @@ app.get("/health", (req, res) => {
   res.json({ ok: true, apiKeyConfigured: Boolean(GEMINI_API_KEY) });
 });
 
-// Dedicated App Builder endpoint
+// Fast App Builder endpoint (accepts optional attachments)
 app.post("/build-app", async (req, res) => {
   try {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
-    if (!prompt) return res.status(400).json({ error: "Missing 'prompt'." });
-
-    const built = await buildAndValidateApp(prompt);
+    const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (!prompt && attachments.length === 0) {
+      return res.status(400).json({ error: "Missing 'prompt'." });
+    }
+    const built = await buildAndValidateApp(prompt || "Build an interactive app based on the attached file.", attachments);
     return res.json({
       ...built,
       isApp: true,
       reply: built.repaired
-        ? `Built and auto-repaired with ${built.modelUsed}. Tap Open Live Preview to play.`
-        : `Built with ${built.modelUsed}. Tap Open Live Preview to run it.`
+        ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
+        : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
     });
   } catch (err) {
     console.error("[/build-app]", err);
@@ -332,12 +383,13 @@ app.post("/build-app", async (req, res) => {
   }
 });
 
-// Runtime error auto-repair endpoint (called by WebView Auto-Fix)
+// Runtime error auto-repair endpoint
 app.post("/repair-app", async (req, res) => {
   try {
-    const prompt = String(req.body?.prompt || "Fix the app/game").trim();
+    const startedAt = Date.now();
+    const prompt = String(req.body?.prompt || "Fix the game/app").trim();
     const brokenHtml = String(req.body?.html || "").trim();
-    const runtimeError = String(req.body?.error || "Blank canvas or missing game visuals (only controls visible)").trim();
+    const runtimeError = String(req.body?.error || "Missing game visuals or only controls visible on canvas").trim();
 
     if (!brokenHtml) {
       const built = await buildAndValidateApp(prompt);
@@ -346,21 +398,23 @@ app.post("/repair-app", async (req, res) => {
 
     const repairPrompt = [
       `Original user request:\n${prompt}`,
-      `Reported bug / runtime error:\n${runtimeError}`,
-      `Return ONE complete fixed single-file HTML5 document (<!DOCTYPE html> ... </html>). Make sure the 2D <canvas> fills the viewport, draws the full environment/track/car/sprites immediately on load before clicking anything, uses zero external dependencies, avoids ctx.roundRect(), and runs cleanly in Android WebView.`,
-      `Current HTML (first 16000 chars):\n${brokenHtml.slice(0, 16000)}`
+      `Bug / error to fix:\n${runtimeError}`,
+      `Return ONE complete fixed HTML5 document (<!DOCTYPE html> ... </html>). Ensure a full-screen 2D <canvas> draws environment, road/arena, player sprite, obstacles, HUD, and Start/Game Over screens immediately on load, zero external URLs, no ctx.roundRect(), and clean WebView compatibility.`,
+      `Current HTML (first 14000 chars):\n${brokenHtml.slice(0, 14000)}`
     ].join("\n\n");
 
-    const fixed = await generateAppHtml(repairPrompt, "HIGH");
+    const fixed = await generateAppHtml([{ text: repairPrompt }], APP_CHAIN);
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     const issues = findHtmlIssues(prompt, fixed.html, fixed.finishReason);
 
     return res.json({
       html: fixed.html,
       modelUsed: fixed.modelUsed,
       repaired: true,
+      elapsedSec,
       remainingIssues: issues,
       isApp: true,
-      reply: `Repaired with ${fixed.modelUsed}.`
+      reply: `Repaired in ${elapsedSec}s (${fixed.modelUsed}).`
     });
   } catch (err) {
     console.error("[/repair-app]", err);
@@ -368,38 +422,33 @@ app.post("/repair-app", async (req, res) => {
   }
 });
 
-// Chat endpoint (also auto-routes explicit app/game build prompts for backward compatibility)
+// Fast Chat endpoint with attachments + auto-routing for app/game build requests
 app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || req.body?.prompt || "").trim();
-    if (!message) return res.status(400).json({ error: "Missing 'message'." });
+    const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (!message && attachments.length === 0) {
+      return res.status(400).json({ error: "Missing 'message'." });
+    }
 
-    if (req.body?.autoBuild !== false && isAppBuildRequest(message)) {
-      const built = await buildAndValidateApp(message);
+    if (req.body?.autoBuild !== false && message && isAppBuildRequest(message)) {
+      const built = await buildAndValidateApp(message, attachments);
       const summary = built.repaired
-        ? `Built and auto-checked your app with ${built.modelUsed}. Tap Open Live Preview to test it.`
-        : `Your app is ready (${built.modelUsed}). Tap Open Live Preview to run it.`;
+        ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
+        : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`;
       return res.json({
         reply: summary,
         text: summary,
         html: built.html,
         modelUsed: built.modelUsed,
         repaired: built.repaired,
-        remainingIssues: built.remainingIssues,
+        elapsedSec: built.elapsedSec,
         isApp: true
       });
     }
 
-    const rawHistory = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
-    const contents = [];
-    for (const item of rawHistory) {
-      const role = item?.role === "assistant" || item?.role === "model" ? "model" : "user";
-      const txt = String(item?.text || item?.content || "").trim();
-      if (txt) {
-        contents.push({ role, parts: [{ text: txt.slice(0, 4000) }] });
-      }
-    }
-    contents.push({ role: "user", parts: [{ text: message }] });
+    const contents = normalizeHistory(Array.isArray(req.body?.history) ? req.body.history : []);
+    contents.push({ role: "user", parts: buildUserParts(message, attachments) });
 
     let result;
     let modelUsed = CHAT_PRIMARY_MODEL;
@@ -409,8 +458,9 @@ app.post("/chat", async (req, res) => {
         systemText: CHAT_SYSTEM,
         contents,
         maxOutputTokens: 4096,
-        thinkingLevel: "LOW",
-        timeoutMs: 60000
+        thinkingLevel: attachments.length > 0 ? "LOW" : "MINIMAL",
+        timeoutMs: 30000,
+        retries: 0
       });
     } catch (primaryErr) {
       console.warn("[/chat] Primary failed, falling back:", primaryErr.message);
@@ -421,7 +471,8 @@ app.post("/chat", async (req, res) => {
         contents,
         maxOutputTokens: 4096,
         thinkingLevel: "LOW",
-        timeoutMs: 60000
+        timeoutMs: 35000,
+        retries: 0
       });
     }
 
@@ -433,7 +484,7 @@ app.post("/chat", async (req, res) => {
   }
 });
 
-// Image generation endpoint (requires paid-tier Gemini API billing)
+// Image generation endpoint (requires paid-tier billing)
 app.post("/generate-image", async (req, res) => {
   try {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
@@ -443,13 +494,14 @@ app.post("/generate-image", async (req, res) => {
       model: IMAGE_MODEL,
       contents: [{ role: "user", parts: [{ text: prompt }] }],
       responseModalities: ["TEXT", "IMAGE"],
-      timeoutMs: 90000
+      timeoutMs: 75000,
+      retries: 1
     });
 
     const imagePart = (result.parts || []).find((p) => p.inlineData && p.inlineData.data);
     if (!imagePart) {
       return res.status(502).json({
-        error: result.text || "No image data returned by Gemini. Verify billing is enabled for gemini-3.1-flash-image."
+        error: result.text || "No image data returned. Verify paid billing is enabled for gemini-3.1-flash-image."
       });
     }
 
@@ -465,7 +517,7 @@ app.post("/generate-image", async (req, res) => {
   }
 });
 
-// Video generation endpoint via Interactions API (requires paid-tier Gemini API billing)
+// Video generation endpoint via Interactions API (requires paid-tier billing)
 app.post("/generate-video", async (req, res) => {
   try {
     if (!GEMINI_API_KEY) {
@@ -520,30 +572,23 @@ app.post("/generate-video", async (req, res) => {
       }
     }
 
-    // If API returned a protected download URI, fetch bytes server-side so Android needs no API key
     if (!videoBase64 && videoUri) {
       const dl = await fetch(videoUri, {
         headers: { "x-goog-api-key": GEMINI_API_KEY },
         signal: AbortSignal.timeout(90000)
       });
       if (dl.ok) {
-        const buf = Buffer.from(await dl.arrayBuffer());
-        videoBase64 = buf.toString("base64");
+        videoBase64 = Buffer.from(await dl.arrayBuffer()).toString("base64");
       }
     }
 
     if (!videoBase64) {
       return res.status(502).json({
-        error: "No video data returned. Confirm paid billing is enabled for gemini-omni-1.2-flash in Google AI Studio."
+        error: "No video data returned. Confirm paid billing is enabled for gemini-omni-1.2-flash."
       });
     }
 
-    return res.json({
-      videoBase64,
-      mimeType,
-      text: "Video generated.",
-      modelUsed: VIDEO_MODEL
-    });
+    return res.json({ videoBase64, mimeType, text: "Video generated.", modelUsed: VIDEO_MODEL });
   } catch (err) {
     console.error("[/generate-video]", err);
     return res.status(err.httpStatus || 502).json({ error: err.message || "Video generation failed." });
@@ -551,5 +596,5 @@ app.post("/generate-video", async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Aura AI server listening on port ${PORT} (Node ${process.version}, key=${Boolean(GEMINI_API_KEY)})`);
+  console.log(`Aura AI server ready on port ${PORT} (Node ${process.version}, key=${Boolean(GEMINI_API_KEY)})`);
 });
