@@ -17,11 +17,11 @@ const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-// Verified active Gemini API model IDs (Dec 2026) — lowercase thinkingLevel for REST v1beta
+// Verified Gemini API model IDs (Dec 2026) — lowercase thinkingLevel for REST v1beta
 const APP_CHAIN = [
-  { model: "gemini-helium", thinking: "low", timeoutMs: 32000 },
-  { model: "gemini-3.8-flash", thinking: "low", timeoutMs: 28000 },
-  { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 25000 }
+  { model: "gemini-helium", thinking: "low", timeoutMs: 38000 },
+  { model: "gemini-3.8-flash", thinking: "low", timeoutMs: 34000 },
+  { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 30000 }
 ];
 const CHAT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
 const CHAT_FALLBACK_MODEL = "gemini-helium";
@@ -38,36 +38,61 @@ If the user asks for an image or video directly in chat, briefly tell them to sw
 const APP_BUILDER_SYSTEM = `
 You are Aura App Builder. Output ONLY ONE complete, runnable, self-contained HTML5 document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no explanations outside the HTML.
 
-GOAL: Build polished, genuinely FUN, full-featured apps and arcade-quality games — NEVER minimal toy demos, NEVER static buttons over an empty box, NEVER calculator-like cards when the user asks for a game.
+GOAL: Build polished, genuinely FUN, full-featured apps and arcade-quality 2D games — NEVER minimal toy demos, NEVER static buttons over an empty box, NEVER calculator-like cards when the user asks for a game.
 
 STRICT RULES:
-1. ZERO EXTERNAL DEPENDENCIES: No CDN scripts (no Three.js, Phaser, p5.js, Tailwind CDN, Google Fonts), no external images/audio, no fetch(). Everything must work 100% offline in Android WebView.
-2. ALL GAMES MUST USE 2D CANVAS (<canvas id="gameCanvas"></canvas> + getContext('2d')). Never use WebGL unless explicitly asked.
+1. ZERO EXTERNAL DEPENDENCIES: No CDN scripts (no Three.js, Phaser, p5.js, Tailwind CDN, Google Fonts), no external images/audio, no fetch(). Everything must work offline inside Android WebView.
+2. ALL GAMES MUST USE 2D CANVAS (<canvas id="gameCanvas"></canvas> + getContext('2d')). Never use WebGL in 2D mode.
 3. FULL VISUAL QUALITY FOR GAMES (procedural Canvas 2D art, compact clean code ~220-380 lines):
-   - Always draw rich visuals on the VERY FIRST FRAME before any button is pressed (animated/ready preview scene!).
-   - For CAR / RACING / DRIVING games:
-     a) Sky/horizon or grass shoulders with parallax trees, bushes, streetlamps, clouds.
-     b) Scrolling asphalt road with lane markings, red-white curbs, and clear edges.
-     c) Detailed player car: shadow, gradient body, windshield/roof, 4 wheels, headlights, taillights, steering tilt, exhaust/boost sparks.
-     d) Multiple varied traffic/opponent cars, barriers/cones, coins/nitro pickups, smooth collisions, particles on crash.
-     e) Speed (km/h), score/distance, lives/best score HUD, Start button overlay, and Game Over + Play Again overlay.
-   - For SHOOTER / SPACE / RUNNER / SNAKE / FLAPPY / SPORTS / ARCADE games:
-     Draw rich background/environment, detailed player sprite, enemies/obstacles/projectiles, hit particles/explosions, score/lives/high-score HUD, Start + Game Over/Restart screens.
-   - Add simple Web Audio API sound effects (unlocked safely on first touch with try/catch + mute toggle).
-   - Save high score safely inside try/catch with localStorage.
+   - Always draw rich visuals on the VERY FIRST FRAME before any button is pressed.
+   - For CAR / RACING / DRIVING games: grass/shoulders with scrolling trees & streetlamps, asphalt road with lane lines & red-white curbs, detailed player car (shadow, gradient chassis, windshield, 4 wheels, headlights/taillights, boost flames), varied traffic cars, coins/nitro, crash particles (cap active particles <= 40), fading skid marks (cap <= 60), speed/score/lives HUD, Start + Game Over/Play Again screens.
+   - For other games (shooter, runner, snake, flappy, arcade): draw detailed scenery, player sprite, enemies/obstacles, projectiles/particles (capped <= 40), HUD, Start + Game Over screens.
+   - Synthesized Web Audio API sound effects wrapped safely in try/catch with a Mute toggle. Safe localStorage high score wrapped in try/catch.
 4. GUARANTEED CANVAS SIZING & TOUCH LAYERING:
    - html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none; }
    - Canvas: display:block; position:fixed; inset:0; width:100vw; height:100vh; z-index:0;
-   - Controls overlay: position:fixed; inset:0; z-index:10; pointer-events:none; (buttons use pointer-events:auto). Place translucent buttons near bottom corners so the center playfield stays clear!
-   - Write resizeCanvas() reading:
-       var w = Math.max(window.innerWidth || 0, document.documentElement.clientWidth || 0, 320);
-       var h = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0, 480);
-     Scale with dpr = Math.min(window.devicePixelRatio || 1, 2), set canvas.width/height & style width/height, ctx.setTransform(dpr,0,0,dpr,0,0).
-     Run on load, DOMContentLoaded, resize, AND inside loop if canvas.width === 0 || canvas.height === 0.
-5. CONTROLS: Bind pointerdown/pointerup/pointercancel, touchstart/touchend/touchcancel ({passive:false} with e.preventDefault()), mousedown/mouseup/mouseleave, AND keyboard Arrow/WASD keys.
-6. WEBVIEW SAFETY: Do NOT use ctx.roundRect() (use a small arcTo helper). Wrap localStorage and AudioContext in try/catch. Include a tiny window.onerror banner so runtime bugs show clearly.
-7. UTILITY / NON-GAME APPS (calculator, tracker, notes, quiz, dashboard): Clean #FFFFFF white background, dark readable text (#111827), crisp cards, full working interactivity.
+   - Controls overlay: position:fixed; inset:0; z-index:10; pointer-events:none; (buttons use pointer-events:auto). Anchor translucent controls near bottom corners so the playfield stays clear.
+   - Write resizeCanvas() reading Math.max(window.innerWidth||0, document.documentElement.clientWidth||0, 320) and height (min 480), scale by dpr = Math.min(window.devicePixelRatio||1, 2), and ONLY reallocate canvas.width/height when dimensions actually changed.
+5. CONTROLS: Bind pointerdown/pointerup/pointercancel, touchstart/touchend/touchcancel ({passive:false} with e.preventDefault()), mousedown/mouseup/mouseleave, AND keyboard Arrow/WASD/Space keys.
+6. WEBVIEW SAFETY: Do NOT use ctx.roundRect() (use a small arcTo helper). Wrap localStorage and AudioContext in try/catch. Include a tiny window.onerror banner.
+7. UTILITY / NON-GAME APPS: Clean #FFFFFF white background, dark readable text (#111827), crisp cards, full working interactivity.
 8. If an attachment (sketch image, PDF, or code file) is provided, use it directly as your design/code reference.
+`.trim();
+
+const APP_BUILDER_3D_SYSTEM = `
+You are Aura 3D App Builder. Output ONLY ONE complete, runnable HTML5 document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no commentary outside the HTML.
+
+GOAL: Build polished, smooth, genuinely interactive REAL 3D apps and games using the local bundled Three.js 0.188.0 library inside Android WebView.
+
+STRICT THREE.JS & OFFLINE RULES (NEVER VIOLATE):
+1. EXACT LOCAL IMPORT MAP: Inside <head>, BEFORE any <script type="module">, ALWAYS include:
+   <script type="importmap">{"imports":{"three":"https://aura.local/libs/three.module.js"}}</script>
+2. CORE THREE.JS ONLY: Inside <script type="module">, write:
+   import * as THREE from 'three';
+   NEVER import OrbitControls, GLTFLoader, EffectComposer, RoundedBoxGeometry, or anything from 'three/addons/...' or 'three/examples/...'. They are NOT bundled locally and will crash!
+   Write lightweight touch-drag camera orbit/zoom or steering math yourself.
+3. ZERO EXTERNAL ASSETS: No CDN URLs (no jsdelivr/unpkg/cdnjs/googleapis), no external images, HDRIs, GLB models, fonts, audio files, or fetch() calls. Build all textures procedurally with HTML5 CanvasTexture (road stripes, grid, grass, stars, planets) and procedural geometry (BoxGeometry, CylinderGeometry, SphereGeometry, ConeGeometry, TorusGeometry, PlaneGeometry, ExtrudeGeometry).
+4. MOBILE WEBGL STABILITY (CRITICAL FOR ANDROID):
+   - Create renderer as:
+     const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'default' });
+     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+     renderer.shadowMap.enabled = false;
+   - Use THREE.HemisphereLight + THREE.DirectionalLight + THREE.Fog + emissive accents instead of expensive real-time shadow maps (so mobile GPUs stay fast and do not crash).
+   - Listen to renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); showErr('WebGL context lost — tap Reload'); });
+   - Cap particle/debris counts (<= 40) and reuse geometries/materials when spawning traffic, obstacles, buildings, or stars so GPU memory never leaks.
+5. DRAW ON THE VERY FIRST FRAME:
+   - Position the camera so the main 3D scene (car + highway + trees/buildings, OR solar system + sun + glowing planets, OR city/space world) is clearly visible and animated immediately BEFORE tapping Play.
+   - For 3D CAR / RACING games: textured asphalt highway (CanvasTexture with lane lines), red-white curbs, guardrails, scrolling trees/buildings/streetlamps, sky/fog, multi-part detailed player sports car (body, cabin, windshield, 4 spinning wheels, spoiler, headlights, brake lights, boost flame), varied traffic cars/trucks, nitro coins, collision detection with camera shake & sparks (capped), speed (km/h) / score / lives HUD, Start + Game Over/Play Again screens.
+   - For 3D VIEWERS / SOLAR SYSTEM / MODELS: smooth touch-drag orbit (yaw/pitch) + pinch/button zoom, clickable info/preset toggles, ambient starfield/lighting, auto-rotate toggle.
+6. RESIZE ONLY WHEN CHANGED:
+   - html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none; background:#091120; }
+   - renderer.domElement CSS: position:fixed; inset:0; width:100vw; height:100vh; display:block; z-index:0;
+   - Track lastW / lastH; only call renderer.setSize(w, h, false) and update camera.aspect when dimensions actually change (min 320x480 fallback).
+7. TOUCH + KEYBOARD CONTROLS:
+   - Controls overlay: position:fixed; inset:0; z-index:10; pointer-events:none; (buttons pointer-events:auto;). Place translucent controls near bottom corners so the 3D scene stays completely clear.
+   - Bind pointerdown/pointerup/pointercancel, touchstart/touchend/touchcancel ({passive:false} + e.preventDefault()), mouse, and Arrow/WASD/Space keys.
+8. SAFETY & SIZE: Wrap localStorage and Web Audio API in try/catch. Include a tiny window.onerror red banner. Keep the code clean and compact (~220-380 lines) so it builds fast and runs smoothly in Android WebView.
+9. If an attachment (sketch image, PDF, or code file) is provided, use it as your 3D design reference.
 `.trim();
 
 function isGamePrompt(prompt = "") {
@@ -76,9 +101,22 @@ function isGamePrompt(prompt = "") {
   );
 }
 
-function expandShortGamePrompt(prompt = "") {
+function is3DPrompt(prompt = "") {
+  return /\b(3d|3-d|three\.?js|webgl|first[- ]person|third[- ]person|fps|solar system|3d car|3d race|3d city|3d house|3d room|3d model|3d viewer|3d world|3d cube|3d space)\b/i.test(
+    prompt
+  );
+}
+
+function expandShortPrompt(prompt = "", is3D = false) {
   const clean = String(prompt || "").trim();
-  if (clean.split(/\s+/).length <= 2 && isGamePrompt(clean)) {
+  const wordCount = clean.split(/\s+/).length;
+  if (is3D && wordCount <= 3) {
+    if (/\b(car|race|racing|drive|driving|bike|truck|highway|drift)\b/i.test(clean)) {
+      return `Build a complete playable 3D ${clean} game using Three.js with a textured asphalt highway, curbs, scrolling buildings/trees/streetlamps, sky & fog, detailed multi-part player car with spinning wheels and headlights, traffic cars, nitro coins, collisions, speed/score/lives HUD, Start & Game Over/Play Again screens, touch buttons (left, right, brake, nitro, accelerate), and keyboard controls. Keep code clean (~260-360 lines).`;
+    }
+    return `Build a rich interactive 3D ${clean} scene/app using Three.js with procedural geometry, CanvasTexture details, clean Hemisphere + Directional lighting, smooth animations, touch-drag orbit/zoom controls, clean HUD buttons, and mobile-safe performance. Keep code clean (~220-340 lines).`;
+  }
+  if (!is3D && wordCount <= 2 && isGamePrompt(clean)) {
     return `Build a complete, playable 2D ${clean} arcade game on HTML5 Canvas with rich scenery, scrolling road or arena, detailed player sprite, moving obstacles/enemies, collectibles, particle effects, score/speed/lives HUD, Start screen, Game Over + Play Again button, mobile touch buttons, and keyboard controls. Keep code clean and compact (~220-340 lines).`;
   }
   return clean;
@@ -90,8 +128,8 @@ function isAppBuildRequest(prompt = "") {
     return false;
   }
   const hasAction = /\b(build|create|make|generate|develop|code|design|give me)\b/i.test(p);
-  const hasTarget = /\b(app|application|mini[- ]?app|game|calculator|website|web\s*app|webpage|dashboard|tracker|timer|stopwatch|clock|to[- ]?do|quiz|car|racing|snake|flappy|tetris|pong|shooter|runner|cricket|tic[- ]?tac[- ]?toe)\b/i.test(p);
-  const standaloneGame = isGamePrompt(p) && p.split(/\s+/).length <= 12;
+  const hasTarget = /\b(app|application|mini[- ]?app|game|3d|three\.?js|calculator|website|web\s*app|webpage|dashboard|tracker|timer|stopwatch|clock|to[- ]?do|quiz|car|racing|snake|flappy|tetris|pong|shooter|runner|cricket|tic[- ]?tac[- ]?toe|solar system)\b/i.test(p);
+  const standaloneGame = (isGamePrompt(p) || is3DPrompt(p)) && p.split(/\s+/).length <= 12;
   return (hasAction && hasTarget) || standaloneGame;
 }
 
@@ -105,7 +143,18 @@ function extractHtmlDocument(raw = "") {
   return s.trim();
 }
 
-function findHtmlIssues(prompt, html, finishReason = "") {
+function hasDisallowedExternalScript(html, is3D) {
+  const scriptSrcMatches = html.match(/<script[^>]+src\s*=\s*["'](https?:\/\/[^"']+)["']/gi) || [];
+  for (const tag of scriptSrcMatches) {
+    const m = tag.match(/src\s*=\s*["'](https?:\/\/[^"']+)["']/i);
+    const url = m ? m[1] : "";
+    const allowedLocal = is3D && /^https:\/\/aura\.local\/libs\/three\.(module|core)\.js$/i.test(url);
+    if (!allowedLocal) return url;
+  }
+  return "";
+}
+
+function findHtmlIssues(prompt, html, finishReason = "", is3D = false) {
   const issues = [];
   if (finishReason === "MAX_TOKENS") {
     issues.push("Output was truncated (MAX_TOKENS). Write complete, concise code ending with </html>.");
@@ -114,8 +163,10 @@ function findHtmlIssues(prompt, html, finishReason = "") {
     issues.push("HTML document is incomplete (missing <html> or </html>).");
   }
   if (!/<body[\s>]/i.test(html)) issues.push("Missing <body>.");
-  if (/<script[^>]+src\s*=\s*["']https?:\/\//i.test(html)) {
-    issues.push("Contains external <script src=...> CDN URL blocked in WebView.");
+
+  const badScript = hasDisallowedExternalScript(html, is3D);
+  if (badScript) {
+    issues.push(`Contains disallowed external script URL (${badScript}). Use offline local assets only.`);
   }
   if (/<img[^>]+src\s*=\s*["']https?:\/\//i.test(html)) {
     issues.push("Contains external <img src=...> URL.");
@@ -123,28 +174,53 @@ function findHtmlIssues(prompt, html, finishReason = "") {
   if (/<link[^>]+href\s*=\s*["']https?:\/\//i.test(html)) {
     issues.push("Contains external <link href=...> URL.");
   }
-  if (/\.roundRect\s*\(/i.test(html)) {
-    issues.push("Uses ctx.roundRect(); replace with classic moveTo/lineTo/arcTo helper.");
-  }
-  if (isGamePrompt(prompt)) {
-    if (!/<canvas[\s>]/i.test(html)) issues.push("Game is missing a <canvas> element.");
-    if (!/getContext\s*\(\s*['"]2d['"]\s*\)/i.test(html)) {
-      issues.push("Game must use Canvas 2D getContext('2d').");
+
+  if (is3D) {
+    if (!/three\/(?:addons|examples)/i.test(html) === false) {
+      issues.push("Imports unavailable 'three/addons' or 'three/examples' module (only core 'three' is bundled). Write controls/helpers directly.");
     }
-    if (/getContext\s*\(\s*['"](?:webgl|webgl2|experimental-webgl)['"]/i.test(html)) {
-      issues.push("Game uses WebGL instead of Canvas 2D; rewrite in Canvas 2D.");
+    if (!/https:\/\/aura\.local\/libs\/three\.module\.js/i.test(html)) {
+      issues.push("Missing import map pointing 'three' to 'https://aura.local/libs/three.module.js'.");
     }
-    if (!/requestAnimationFrame/i.test(html)) {
-      issues.push("Game is missing requestAnimationFrame loop.");
+    if (!/import\s+.*from\s+['"]three['"]/i.test(html)) {
+      issues.push("Missing ES module import: import * as THREE from 'three';");
     }
-    const drawMatches = html.match(
-      /\b(fillRect|strokeRect|arc|ellipse|lineTo|quadraticCurveTo|bezierCurveTo|createLinearGradient|createRadialGradient|fillText)\s*\(/g
-    );
-    if (!drawMatches || drawMatches.length < 6) {
-      issues.push("Insufficient Canvas 2D drawing commands—must draw scenery, player sprite, obstacles, and HUD.");
+    if (!/WebGLRenderer/i.test(html)) {
+      issues.push("Missing THREE.WebGLRenderer setup.");
     }
-    if (html.length < 2200) {
-      issues.push("Game HTML is too minimal—build a full playable game with environment, sprites, collisions, HUD, and Start/Game Over screens.");
+    if (!/requestAnimationFrame|setAnimationLoop/i.test(html)) {
+      issues.push("Missing animation loop (requestAnimationFrame or renderer.setAnimationLoop).");
+    }
+    if (/cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com/i.test(html)) {
+      issues.push("Contains external CDN URL; replace with 'https://aura.local/libs/three.module.js'.");
+    }
+    if (html.length < 1800) {
+      issues.push("3D scene HTML is too minimal — add rich procedural geometry, lighting, animation, and touch controls.");
+    }
+  } else {
+    if (/\.roundRect\s*\(/i.test(html)) {
+      issues.push("Uses ctx.roundRect(); replace with classic moveTo/lineTo/arcTo helper.");
+    }
+    if (isGamePrompt(prompt)) {
+      if (!/<canvas[\s>]/i.test(html)) issues.push("Game is missing a <canvas> element.");
+      if (!/getContext\s*\(\s*['"]2d['"]\s*\)/i.test(html)) {
+        issues.push("Game must use Canvas 2D getContext('2d').");
+      }
+      if (/getContext\s*\(\s*['"](?:webgl|webgl2|experimental-webgl)['"]/i.test(html)) {
+        issues.push("2D mode uses WebGL instead of Canvas 2D; rewrite in Canvas 2D.");
+      }
+      if (!/requestAnimationFrame/i.test(html)) {
+        issues.push("Game is missing requestAnimationFrame loop.");
+      }
+      const drawMatches = html.match(
+        /\b(fillRect|strokeRect|arc|ellipse|lineTo|quadraticCurveTo|bezierCurveTo|createLinearGradient|createRadialGradient|fillText)\s*\(/g
+      );
+      if (!drawMatches || drawMatches.length < 6) {
+        issues.push("Insufficient Canvas 2D drawing commands—must draw scenery, player sprite, obstacles, and HUD.");
+      }
+      if (html.length < 2200) {
+        issues.push("Game HTML is too minimal—build a full playable game with environment, sprites, collisions, HUD, and Start/Game Over screens.");
+      }
     }
   }
   return issues;
@@ -172,9 +248,7 @@ function buildUserParts(text, attachments = []) {
       }
     }
   }
-  parts.push({
-    text: text || "Please analyze the attached file(s)."
-  });
+  parts.push({ text: text || "Please analyze the attached file(s)." });
   return parts;
 }
 
@@ -220,7 +294,7 @@ async function callGenerateContent({
   maxOutputTokens,
   thinkingLevel,
   responseModalities,
-  timeoutMs = 32000,
+  timeoutMs = 34000,
   retries = 0
 }) {
   if (!GEMINI_API_KEY) {
@@ -257,7 +331,6 @@ async function callGenerateContent({
         const info = buildErrorInfo(res.status, rawText, model);
         const err = new Error(info.message);
         err.httpStatus = info.status;
-        // Fail fast on 429/402/404/400 so fallback model starts immediately
         if ((res.status === 500 || res.status === 503) && attempt < retries) {
           lastErr = err;
           await new Promise((r) => setTimeout(r, 900));
@@ -288,14 +361,14 @@ async function callGenerateContent({
   throw lastErr || new Error(`Gemini ${model} failed.`);
 }
 
-async function generateAppHtml(userParts, chain = APP_CHAIN, onStatus = null) {
+async function generateAppHtml(userParts, chain = APP_CHAIN, systemText = APP_BUILDER_SYSTEM, onStatus = null, is3D = false) {
   let lastErr = null;
   for (const cfg of chain) {
     try {
-      if (onStatus) onStatus(`Building with ${cfg.model}`);
+      if (onStatus) onStatus(is3D ? `Building 3D (${cfg.model})` : `Building (${cfg.model})`);
       const result = await callGenerateContent({
         model: cfg.model,
-        systemText: APP_BUILDER_SYSTEM,
+        systemText,
         contents: [{ role: "user", parts: userParts }],
         maxOutputTokens: 20480,
         thinkingLevel: cfg.thinking,
@@ -313,38 +386,50 @@ async function generateAppHtml(userParts, chain = APP_CHAIN, onStatus = null) {
   throw lastErr || new Error("All app builder models failed.");
 }
 
-async function buildAndValidateApp(prompt, attachments = [], onStatus = null) {
+async function buildAndValidateApp(prompt, attachments = [], force3D = false, onStatus = null) {
   const startedAt = Date.now();
-  const effectivePrompt = expandShortGamePrompt(prompt);
+  const is3D = Boolean(force3D || is3DPrompt(prompt));
+  const systemText = is3D ? APP_BUILDER_3D_SYSTEM : APP_BUILDER_SYSTEM;
+  const effectivePrompt = expandShortPrompt(prompt, is3D);
   const userParts = buildUserParts(effectivePrompt, attachments);
-  let { html, modelUsed, finishReason } = await generateAppHtml(userParts, APP_CHAIN, onStatus);
-  let issues = findHtmlIssues(effectivePrompt, html, finishReason);
+
+  let { html, modelUsed, finishReason } = await generateAppHtml(userParts, APP_CHAIN, systemText, onStatus, is3D);
+  let issues = findHtmlIssues(effectivePrompt, html, finishReason, is3D);
   let repaired = false;
 
   const elapsedMs = Date.now() - startedAt;
-  if (issues.length > 0 && elapsedMs < 30000) {
+  if (issues.length > 0 && elapsedMs < 32000) {
     repaired = true;
-    if (onStatus) onStatus("Checking & refining visuals");
-    const repairText = [
-      `Original user request:\n${effectivePrompt}`,
-      `Fix these issues:\n- ${issues.join("\n- ")}`,
-      `Return ONE complete self-contained HTML5 document (<!DOCTYPE html> ... </html>) with rich Canvas 2D visuals drawn on the very first frame, zero external URLs, zero ctx.roundRect().`,
-      `Previous HTML (first 10000 chars):\n${html.slice(0, 10000)}`
-    ].join("\n\n");
+    if (onStatus) onStatus(is3D ? "Refining 3D scene" : "Refining visuals");
+    const repairText = is3D
+      ? [
+          `Original 3D user request:\n${effectivePrompt}`,
+          `Fix these Three.js issues:\n- ${issues.join("\n- ")}`,
+          `Return ONE complete self-contained HTML5 document (<!DOCTYPE html> ... </html>) using importmap {"imports":{"three":"https://aura.local/libs/three.module.js"}}, core 'three' ONLY (NO OrbitControls/addons/CDN), renderer shadowMap disabled, pixelRatio capped <= 1.5, full visible 3D scene on first frame, and touch controls.`,
+          `Previous HTML (first 10000 chars):\n${html.slice(0, 10000)}`
+        ].join("\n\n")
+      : [
+          `Original user request:\n${effectivePrompt}`,
+          `Fix these issues:\n- ${issues.join("\n- ")}`,
+          `Return ONE complete self-contained HTML5 document (<!DOCTYPE html> ... </html>) with rich Canvas 2D visuals drawn on the very first frame, zero external URLs, zero ctx.roundRect().`,
+          `Previous HTML (first 10000 chars):\n${html.slice(0, 10000)}`
+        ].join("\n\n");
 
     try {
       const fixed = await generateAppHtml(
         [{ text: repairText }],
         [
-          { model: "gemini-helium", thinking: "low", timeoutMs: 26000 },
-          { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 22000 }
+          { model: "gemini-helium", thinking: "low", timeoutMs: 28000 },
+          { model: "gemini-3.5-flash-lite", thinking: "low", timeoutMs: 24000 }
         ],
-        onStatus
+        systemText,
+        onStatus,
+        is3D
       );
-      if (fixed.html && fixed.html.length >= html.length * 0.6) {
+      if (fixed.html && fixed.html.length >= html.length * 0.55) {
         html = fixed.html;
         modelUsed = fixed.modelUsed;
-        issues = findHtmlIssues(effectivePrompt, html, fixed.finishReason);
+        issues = findHtmlIssues(effectivePrompt, html, fixed.finishReason, is3D);
       }
     } catch (repairErr) {
       console.warn("[AppBuilder] Repair skipped:", repairErr.message);
@@ -352,7 +437,7 @@ async function buildAndValidateApp(prompt, attachments = [], onStatus = null) {
   }
 
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-  return { html, modelUsed, repaired, elapsedSec, remainingIssues: issues };
+  return { html, modelUsed, repaired, elapsedSec, is3d: is3D, remainingIssues: issues };
 }
 
 // Background job store (avoids single-request HTTP timeouts)
@@ -365,12 +450,20 @@ function pruneOldBuildJobs() {
   }
 }
 
-// Health check (also warms up Render during splash screen)
+function makeBuildReply(built) {
+  const kind = built.is3d ? "3D app" : "app";
+  return built.repaired
+    ? `Built & checked ${kind} in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview.`
+    : `Built ${kind} in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview.`;
+}
+
+// Health check
 app.get("/", (req, res) => {
   res.json({
     ok: true,
     service: "aura-ai-server",
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
+    threeSupport: true,
     appChain: APP_CHAIN.map((c) => `${c.model}:${c.thinking}`),
     chatPrimary: CHAT_PRIMARY_MODEL,
     image: IMAGE_MODEL,
@@ -379,14 +472,15 @@ app.get("/", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true, apiKeyConfigured: Boolean(GEMINI_API_KEY) });
+  res.json({ ok: true, apiKeyConfigured: Boolean(GEMINI_API_KEY), threeSupport: true });
 });
 
-// Async job-polling App Builder endpoints
+// Async job-polling App & 3D Builder endpoints
 app.post("/build-app-start", (req, res) => {
   pruneOldBuildJobs();
   const prompt = String(req.body?.prompt || req.body?.message || "").trim();
   const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+  const force3D = Boolean(req.body?.is3d === true || req.body?.mode === "3d");
   if (!prompt && attachments.length === 0) {
     return res.status(400).json({ error: "Missing 'prompt'." });
   }
@@ -394,7 +488,7 @@ app.post("/build-app-start", (req, res) => {
   const jobId = crypto.randomUUID();
   const job = {
     state: "running",
-    status: "Starting app builder",
+    status: force3D ? "Starting 3D builder" : "Starting app builder",
     startedAt: Date.now(),
     result: null,
     error: ""
@@ -404,19 +498,14 @@ app.post("/build-app-start", (req, res) => {
   (async () => {
     try {
       const built = await buildAndValidateApp(
-        prompt || "Build an interactive app based on the attached file.",
+        prompt || (force3D ? "Build an interactive 3D scene based on the attached file." : "Build an interactive app based on the attached file."),
         attachments,
+        force3D,
         (st) => { job.status = st; }
       );
       job.state = "done";
       job.status = "Ready";
-      job.result = {
-        ...built,
-        isApp: true,
-        reply: built.repaired
-          ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
-          : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
-      };
+      job.result = { ...built, isApp: true, reply: makeBuildReply(built) };
     } catch (err) {
       console.error("[/build-app-start job]", err);
       job.state = "error";
@@ -433,69 +522,80 @@ app.get("/build-app-status/:jobId", (req, res) => {
     return res.status(404).json({ state: "error", error: "Build job expired or server restarted. Try again." });
   }
   const elapsedSec = ((Date.now() - job.startedAt) / 1000).toFixed(1);
-  if (job.state === "done") {
-    return res.json({ state: "done", elapsedSec, ...job.result });
-  }
-  if (job.state === "error") {
-    return res.json({ state: "error", elapsedSec, error: job.error });
-  }
+  if (job.state === "done") return res.json({ state: "done", elapsedSec, ...job.result });
+  if (job.state === "error") return res.json({ state: "error", elapsedSec, error: job.error });
   return res.json({ state: "running", elapsedSec, status: job.status });
 });
 
-// Synchronous fallback App Builder endpoint
+// Synchronous fallback App & 3D Builder endpoint
 app.post("/build-app", async (req, res) => {
   try {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
     const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const force3D = Boolean(req.body?.is3d === true || req.body?.mode === "3d");
     if (!prompt && attachments.length === 0) {
       return res.status(400).json({ error: "Missing 'prompt'." });
     }
-    const built = await buildAndValidateApp(prompt || "Build an interactive app based on the attached file.", attachments);
-    return res.json({
-      ...built,
-      isApp: true,
-      reply: built.repaired
-        ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
-        : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
-    });
+    const built = await buildAndValidateApp(
+      prompt || (force3D ? "Build an interactive 3D scene based on the attached file." : "Build an interactive app based on the attached file."),
+      attachments,
+      force3D
+    );
+    return res.json({ ...built, isApp: true, reply: makeBuildReply(built) });
   } catch (err) {
     console.error("[/build-app]", err);
     return res.status(err.httpStatus || 502).json({ error: err.message || "App build failed." });
   }
 });
 
-// Runtime error auto-repair endpoint
+// Runtime error auto-repair endpoint (2D & 3D aware)
 app.post("/repair-app", async (req, res) => {
   try {
     const startedAt = Date.now();
-    const prompt = expandShortGamePrompt(String(req.body?.prompt || "Fix the game/app").trim());
+    const rawPrompt = String(req.body?.prompt || "Fix the game/app").trim();
     const brokenHtml = String(req.body?.html || "").trim();
-    const runtimeError = String(req.body?.error || "Missing game visuals or only controls visible on canvas").trim();
+    const is3D = Boolean(
+      req.body?.is3d === true ||
+      req.body?.mode === "3d" ||
+      is3DPrompt(rawPrompt) ||
+      /three\.module\.js|WebGLRenderer/i.test(brokenHtml)
+    );
+    const prompt = expandShortPrompt(rawPrompt, is3D);
+    const runtimeError = String(req.body?.error || "Blank screen, crash, or missing visuals").trim();
 
     if (!brokenHtml) {
-      const built = await buildAndValidateApp(prompt);
-      return res.json({ ...built, repaired: true, isApp: true });
+      const built = await buildAndValidateApp(prompt, [], is3D);
+      return res.json({ ...built, repaired: true, isApp: true, reply: makeBuildReply(built) });
     }
 
-    const repairPrompt = [
-      `Original user request:\n${prompt}`,
-      `Bug / error to fix:\n${runtimeError}`,
-      `Return ONE complete fixed HTML5 document (<!DOCTYPE html> ... </html>). Ensure a full-screen 2D <canvas> draws environment, road/arena, player sprite, obstacles, HUD, and Start/Game Over screens immediately on load, zero external URLs, no ctx.roundRect(), and clean WebView compatibility.`,
-      `Current HTML (first 14000 chars):\n${brokenHtml.slice(0, 14000)}`
-    ].join("\n\n");
+    const repairPrompt = is3D
+      ? [
+          `Original 3D request:\n${prompt}`,
+          `Bug / WebGL error to fix:\n${runtimeError}`,
+          `Return ONE complete fixed Three.js HTML5 document (<!DOCTYPE html> ... </html>). MUST include <script type="importmap">{"imports":{"three":"https://aura.local/libs/three.module.js"}}</script>, core 'three' only (no OrbitControls/addons/CDN), shadowMap disabled, pixelRatio capped <= 1.5, capped particles (<= 40), first-frame visible 3D scene, and touch controls.`,
+          `Current HTML (first 14000 chars):\n${brokenHtml.slice(0, 14000)}`
+        ].join("\n\n")
+      : [
+          `Original user request:\n${prompt}`,
+          `Bug / error to fix:\n${runtimeError}`,
+          `Return ONE complete fixed HTML5 document (<!DOCTYPE html> ... </html>). Ensure a full-screen 2D <canvas> draws environment, road/arena, player sprite, obstacles, HUD, and Start/Game Over screens immediately on load, zero external URLs, no ctx.roundRect(), capped particles (<= 40), and clean WebView compatibility.`,
+          `Current HTML (first 14000 chars):\n${brokenHtml.slice(0, 14000)}`
+        ].join("\n\n");
 
-    const fixed = await generateAppHtml([{ text: repairPrompt }], APP_CHAIN);
+    const systemText = is3D ? APP_BUILDER_3D_SYSTEM : APP_BUILDER_SYSTEM;
+    const fixed = await generateAppHtml([{ text: repairPrompt }], APP_CHAIN, systemText, null, is3D);
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-    const issues = findHtmlIssues(prompt, fixed.html, fixed.finishReason);
+    const issues = findHtmlIssues(prompt, fixed.html, fixed.finishReason, is3D);
 
     return res.json({
       html: fixed.html,
       modelUsed: fixed.modelUsed,
       repaired: true,
       elapsedSec,
+      is3d: is3D,
       remainingIssues: issues,
       isApp: true,
-      reply: `Repaired in ${elapsedSec}s (${fixed.modelUsed}).`
+      reply: `Repaired ${is3D ? "3D app" : "app"} in ${elapsedSec}s (${fixed.modelUsed}).`
     });
   } catch (err) {
     console.error("[/repair-app]", err);
@@ -503,7 +603,7 @@ app.post("/repair-app", async (req, res) => {
   }
 });
 
-// Chat endpoint with attachments + auto-routing for app/game build requests
+// Chat endpoint (auto-routes app/game/3D build requests)
 app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || req.body?.prompt || "").trim();
@@ -513,17 +613,15 @@ app.post("/chat", async (req, res) => {
     }
 
     if (req.body?.autoBuild !== false && message && isAppBuildRequest(message)) {
-      const built = await buildAndValidateApp(message, attachments);
-      const summary = built.repaired
-        ? `Built & checked in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`
-        : `Built in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview to play.`;
+      const built = await buildAndValidateApp(message, attachments, is3DPrompt(message));
       return res.json({
-        reply: summary,
-        text: summary,
+        reply: makeBuildReply(built),
+        text: makeBuildReply(built),
         html: built.html,
         modelUsed: built.modelUsed,
         repaired: built.repaired,
         elapsedSec: built.elapsedSec,
+        is3d: built.is3d,
         isApp: true
       });
     }
@@ -558,7 +656,7 @@ app.post("/chat", async (req, res) => {
     }
 
     const reply = result.text || "I received an empty response. Please try again.";
-    return res.json({ reply, text: reply, modelUsed, isApp: false });
+    return res.json({ reply, text: reply, modelUsed, isApp: false, is3d: false });
   } catch (err) {
     console.error("[/chat]", err);
     return res.status(err.httpStatus || 502).json({ error: err.message || "Chat request failed." });
@@ -677,5 +775,5 @@ app.post("/generate-video", async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Aura AI server ready on port ${PORT} (Node ${process.version}, key=${Boolean(GEMINI_API_KEY)})`);
+  console.log(`Aura AI server ready on port ${PORT} (Node ${process.version}, three=true, key=${Boolean(GEMINI_API_KEY)})`);
 });
