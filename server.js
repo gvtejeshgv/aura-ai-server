@@ -17,7 +17,7 @@ const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
-// Verified Gemini API model IDs (Dec 2026) — lowercase thinkingLevel for REST v1beta
+// Verified Gemini API model IDs (Jan 2027) — lowercase thinkingLevel for REST v1beta
 const APP_CHAIN = [
   { model: "gemini-helium", thinking: "low", timeoutMs: 38000 },
   { model: "gemini-3.8-flash", thinking: "low", timeoutMs: 34000 },
@@ -25,8 +25,18 @@ const APP_CHAIN = [
 ];
 const CHAT_PRIMARY_MODEL = "gemini-3.5-flash-lite";
 const CHAT_FALLBACK_MODEL = "gemini-helium";
-const IMAGE_MODEL = "gemini-3.1-flash-image"; // Paid tier only
-const VIDEO_MODEL = "gemini-omni-1.2-flash";  // Paid tier only
+const IMAGE_MODEL = "gemini-nano-banana-2.1"; // Paid tier only
+const VIDEO_MODEL = "gemini-omni-1.2-flash";   // Paid tier only (no free API tier)
+
+// Free-tier Image Generation via Cloudflare Workers AI (FLUX.1 Schnell)
+const CF_ACCOUNT_ID = (process.env.CF_ACCOUNT_ID || "").trim();
+const CF_API_TOKEN = (process.env.CF_API_TOKEN || "").trim();
+const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const IMAGE_PROVIDER = (process.env.IMAGE_PROVIDER || "auto").trim().toLowerCase(); // "auto" | "cloudflare" | "gemini"
+
+// Video cost guardrails
+const VIDEO_RESOLUTION = (process.env.VIDEO_RESOLUTION || "360p").trim().toLowerCase(); // "360p" | "720p" | "1080p" | "4k"
+const VIDEO_MAX_SECONDS = Math.min(15, Math.max(3, parseInt(process.env.VIDEO_MAX_SECONDS || "5", 10) || 5));
 
 const CHAT_SYSTEM = `
 You are Aura AI, a helpful, concise, accurate assistant inside an Android app.
@@ -94,6 +104,61 @@ STRICT THREE.JS & OFFLINE RULES (NEVER VIOLATE):
 8. SAFETY & SIZE: Wrap localStorage and Web Audio API in try/catch. Include a tiny window.onerror red banner. Keep the code clean and compact (~220-380 lines) so it builds fast and runs smoothly in Android WebView.
 9. If an attachment (sketch image, PDF, or code file) is provided, use it as your 3D design reference.
 `.trim();
+
+function detectImageMime(base64 = "") {
+  if (base64.startsWith("/9j/")) return "image/jpeg";
+  if (base64.startsWith("iVBOR")) return "image/png";
+  if (base64.startsWith("UklGR")) return "image/webp";
+  return "image/png";
+}
+
+async function generateCloudflareImage(prompt) {
+  if (!CF_ACCOUNT_ID || !CF_API_TOKEN) {
+    const err = new Error("CF_ACCOUNT_ID or CF_API_TOKEN is missing in Render environment variables.");
+    err.httpStatus = 400;
+    throw err;
+  }
+
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(CF_ACCOUNT_ID)}/ai/run/${CF_IMAGE_MODEL}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${CF_API_TOKEN}`,
+      "Content-Type": "application/json"
+    },
+    signal: AbortSignal.timeout(45000),
+    // Keep only supported parameters (prompt <= 2048 chars, steps <= 8)
+    body: JSON.stringify({
+      prompt: String(prompt).slice(0, 2048),
+      steps: 4
+    })
+  });
+
+  const raw = await res.text().catch(() => "");
+  let data = null;
+  try {
+    data = JSON.parse(raw || "{}");
+  } catch (_) {}
+
+  if (!res.ok || data?.success === false) {
+    const apiErr = data?.errors?.[0]?.message || raw.slice(0, 220) || `HTTP ${res.status}`;
+    const err = new Error(`Cloudflare (${res.status}): ${apiErr}`);
+    err.httpStatus = res.status >= 400 ? res.status : 502;
+    throw err;
+  }
+
+  const b64 = data?.result?.image || "";
+  if (!b64) {
+    throw new Error("Cloudflare returned no image data.");
+  }
+
+  return {
+    imageBase64: b64,
+    mimeType: detectImageMime(b64),
+    text: "Image generated.",
+    modelUsed: "flux-1-schnell (CF free tier)"
+  };
+}
 
 function isGamePrompt(prompt = "") {
   return /\b(game|car|race|racing|drive|driving|drift|runner|endless|shooter|space\s*invader|snake|flappy|arcade|bike|truck|bus|highway|plane|jet|platformer|tetris|pong|breakout|brick|cricket|football|soccer|zombie|obstacle|dodger|maze|jump|mario|fighting|fps|sim|simulator|tic[- ]?tac[- ]?toe|chess|ludo|puzzle)\b/i.test(
@@ -176,7 +241,7 @@ function findHtmlIssues(prompt, html, finishReason = "", is3D = false) {
   }
 
   if (is3D) {
-    if (!/three\/(?:addons|examples)/i.test(html) === false) {
+    if (/three\/(?:addons|examples)/i.test(html)) {
       issues.push("Imports unavailable 'three/addons' or 'three/examples' module (only core 'three' is bundled). Write controls/helpers directly.");
     }
     if (!/https:\/\/aura\.local\/libs\/three\.module\.js/i.test(html)) {
@@ -457,22 +522,32 @@ function makeBuildReply(built) {
     : `Built ${kind} in ${built.elapsedSec}s (${built.modelUsed}). Tap Open Live Preview.`;
 }
 
-// Health check
+// Health & config check
 app.get("/", (req, res) => {
   res.json({
     ok: true,
     service: "aura-ai-server",
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
+    cloudflareImageConfigured: Boolean(CF_ACCOUNT_ID && CF_API_TOKEN),
+    imageProvider: IMAGE_PROVIDER,
     threeSupport: true,
     appChain: APP_CHAIN.map((c) => `${c.model}:${c.thinking}`),
     chatPrimary: CHAT_PRIMARY_MODEL,
     image: IMAGE_MODEL,
-    video: VIDEO_MODEL
+    cfImage: CF_IMAGE_MODEL,
+    video: VIDEO_MODEL,
+    videoResolution: VIDEO_RESOLUTION,
+    videoMaxSeconds: VIDEO_MAX_SECONDS
   });
 });
 
 app.get("/health", (req, res) => {
-  res.json({ ok: true, apiKeyConfigured: Boolean(GEMINI_API_KEY), threeSupport: true });
+  res.json({
+    ok: true,
+    apiKeyConfigured: Boolean(GEMINI_API_KEY),
+    cloudflareImageConfigured: Boolean(CF_ACCOUNT_ID && CF_API_TOKEN),
+    threeSupport: true
+  });
 });
 
 // Async job-polling App & 3D Builder endpoints
@@ -663,12 +738,30 @@ app.post("/chat", async (req, res) => {
   }
 });
 
-// Image generation endpoint (requires paid-tier billing)
+// Image generation: Cloudflare free tier (FLUX.1 Schnell) + Gemini Nano Banana 2.1 (paid tier)
 app.post("/generate-image", async (req, res) => {
+  let cfErrorMsg = "";
   try {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
     if (!prompt) return res.status(400).json({ error: "Missing 'prompt'." });
 
+    const hasCF = Boolean(CF_ACCOUNT_ID && CF_API_TOKEN);
+    const tryCF = IMAGE_PROVIDER === "cloudflare" || (IMAGE_PROVIDER === "auto" && hasCF);
+
+    if (tryCF) {
+      try {
+        const cfResult = await generateCloudflareImage(prompt);
+        return res.json(cfResult);
+      } catch (cfErr) {
+        cfErrorMsg = cfErr.message || "Cloudflare image request failed.";
+        console.warn("[/generate-image] Cloudflare failed:", cfErrorMsg);
+        if (IMAGE_PROVIDER === "cloudflare") {
+          return res.status(cfErr.httpStatus || 502).json({ error: cfErrorMsg });
+        }
+      }
+    }
+
+    // Paid-tier Gemini fallback / primary
     const result = await callGenerateContent({
       model: IMAGE_MODEL,
       contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -679,8 +772,9 @@ app.post("/generate-image", async (req, res) => {
 
     const imagePart = (result.parts || []).find((p) => p.inlineData && p.inlineData.data);
     if (!imagePart) {
+      const baseErr = result.text || `No image returned by ${IMAGE_MODEL}.`;
       return res.status(502).json({
-        error: result.text || "No image data returned. Verify paid billing is enabled for gemini-3.1-flash-image."
+        error: cfErrorMsg ? `${cfErrorMsg} | Gemini fallback: ${baseErr}` : baseErr
       });
     }
 
@@ -692,11 +786,17 @@ app.post("/generate-image", async (req, res) => {
     });
   } catch (err) {
     console.error("[/generate-image]", err);
-    return res.status(err.httpStatus || 502).json({ error: err.message || "Image generation failed." });
+    const geminiErr = err.message || "Image generation failed.";
+    const combined = cfErrorMsg
+      ? `${cfErrorMsg} | Gemini fallback: ${geminiErr}`
+      : (err.httpStatus === 402
+          ? `${geminiErr} Add free CF_ACCOUNT_ID + CF_API_TOKEN in Render env vars to generate images at ₹0.`
+          : geminiErr);
+    return res.status(err.httpStatus || 502).json({ error: combined });
   }
 });
 
-// Video generation endpoint via Interactions API (requires paid-tier billing)
+// Video generation via Interactions API (cost-capped; requires paid billing)
 app.post("/generate-video", async (req, res) => {
   try {
     if (!GEMINI_API_KEY) {
@@ -705,7 +805,10 @@ app.post("/generate-video", async (req, res) => {
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
     if (!prompt) return res.status(400).json({ error: "Missing 'prompt'." });
 
-    const duration = String(req.body?.duration || "8s");
+    const reqSec = parseInt(String(req.body?.duration || VIDEO_MAX_SECONDS).replace(/[^\d]/g, ""), 10) || VIDEO_MAX_SECONDS;
+    const duration = `${Math.min(VIDEO_MAX_SECONDS, Math.max(3, reqSec))}s`;
+    const resolution = ["360p", "720p", "1080p", "4k"].includes(VIDEO_RESOLUTION) ? VIDEO_RESOLUTION : "360p";
+
     const response = await fetch(`${API_BASE}/interactions`, {
       method: "POST",
       headers: {
@@ -719,6 +822,7 @@ app.post("/generate-video", async (req, res) => {
         response_format: {
           type: "video",
           duration,
+          resolution,
           delivery: "inline"
         }
       })
@@ -727,7 +831,10 @@ app.post("/generate-video", async (req, res) => {
     if (!response.ok) {
       const rawText = await response.text().catch(() => "");
       const info = buildErrorInfo(response.status, rawText, VIDEO_MODEL);
-      return res.status(info.status).json({ error: info.message });
+      const extra = info.status === 402
+        ? " Real AI video has no free API tier — enable paid Gemini billing, or use a free Storyboard Motion fallback."
+        : "";
+      return res.status(info.status).json({ error: info.message + extra });
     }
 
     const data = await response.json();
@@ -763,11 +870,16 @@ app.post("/generate-video", async (req, res) => {
 
     if (!videoBase64) {
       return res.status(502).json({
-        error: "No video data returned. Confirm paid billing is enabled for gemini-omni-1.2-flash."
+        error: `No video data returned. Confirm paid billing is enabled for ${VIDEO_MODEL}.`
       });
     }
 
-    return res.json({ videoBase64, mimeType, text: "Video generated.", modelUsed: VIDEO_MODEL });
+    return res.json({
+      videoBase64,
+      mimeType,
+      text: `Video generated (${duration}, ${resolution}).`,
+      modelUsed: VIDEO_MODEL
+    });
   } catch (err) {
     console.error("[/generate-video]", err);
     return res.status(err.httpStatus || 502).json({ error: err.message || "Video generation failed." });
@@ -775,5 +887,7 @@ app.post("/generate-video", async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Aura AI server ready on port ${PORT} (Node ${process.version}, three=true, key=${Boolean(GEMINI_API_KEY)})`);
+  console.log(
+    `Aura AI server ready on port ${PORT} (Node ${process.version}, three=true, geminiKey=${Boolean(GEMINI_API_KEY)}, cfImage=${Boolean(CF_ACCOUNT_ID && CF_API_TOKEN)})`
+  );
 });
