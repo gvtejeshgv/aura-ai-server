@@ -466,7 +466,7 @@ function buildStoryboardHtml(title, scenes) {
   playBtn.addEventListener("click", () => {
     playing = !playing;
     playBtn.textContent = playing ? "Pause" : "Play";
-    lastTs = performance.now();
+    lastTs = null;
     try {
       if (masterGain && audioCtx) {
         masterGain.gain.setTargetAtTime(muted || !playing ? 0.0 : 0.25, audioCtx.currentTime, 0.2);
