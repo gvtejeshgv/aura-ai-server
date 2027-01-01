@@ -34,8 +34,12 @@ const CF_API_TOKEN = (process.env.CF_API_TOKEN || "").trim();
 const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const IMAGE_PROVIDER = (process.env.IMAGE_PROVIDER || "auto").trim().toLowerCase(); // "auto" | "cloudflare" | "gemini"
 
-// Video cost guardrails
-const VIDEO_RESOLUTION = (process.env.VIDEO_RESOLUTION || "360p").trim().toLowerCase(); // "360p" | "720p" | "1080p" | "4k"
+// Video provider & cost guardrails
+// "auto": tries paid Gemini Omni first, falls back to free Storyboard Motion Video on 402
+// "storyboard": skips Gemini Omni and builds free Storyboard Motion Video immediately
+// "gemini": strict paid Gemini Omni MP4 only
+const VIDEO_PROVIDER = (process.env.VIDEO_PROVIDER || "auto").trim().toLowerCase();
+const VIDEO_RESOLUTION = (process.env.VIDEO_RESOLUTION || "360p").trim().toLowerCase();
 const VIDEO_MAX_SECONDS = Math.min(15, Math.max(3, parseInt(process.env.VIDEO_MAX_SECONDS || "5", 10) || 5));
 
 const CHAT_SYSTEM = `
@@ -112,6 +116,15 @@ function detectImageMime(base64 = "") {
   return "image/png";
 }
 
+function escapeHtml(str = "") {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function generateCloudflareImage(prompt) {
   if (!CF_ACCOUNT_ID || !CF_API_TOKEN) {
     const err = new Error("CF_ACCOUNT_ID or CF_API_TOKEN is missing in Render environment variables.");
@@ -127,7 +140,6 @@ async function generateCloudflareImage(prompt) {
       "Content-Type": "application/json"
     },
     signal: AbortSignal.timeout(45000),
-    // Keep only supported parameters (prompt <= 2048 chars, steps <= 8)
     body: JSON.stringify({
       prompt: String(prompt).slice(0, 2048),
       steps: 4
@@ -157,6 +169,369 @@ async function generateCloudflareImage(prompt) {
     mimeType: detectImageMime(b64),
     text: "Image generated.",
     modelUsed: "flux-1-schnell (CF free tier)"
+  };
+}
+
+// Build a 3-scene storyboard script using Gemini Flash-Lite (with safe fallback)
+async function planStoryboardScenes(prompt) {
+  const cleanPrompt = String(prompt || "Cinematic scene").trim();
+  const fallback = [
+    {
+      caption: cleanPrompt.slice(0, 80),
+      prompt: `Cinematic wide establishing shot, ${cleanPrompt}, dramatic lighting, ultra detailed, photorealistic, no text`,
+      motion: "zoom-in"
+    },
+    {
+      caption: "Closer angle",
+      prompt: `Dynamic close-up action angle, ${cleanPrompt}, rich reflections, shallow depth of field, photorealistic, no text`,
+      motion: "pan-right"
+    },
+    {
+      caption: "Final reveal",
+      prompt: `Epic golden-hour wide pull-back shot, ${cleanPrompt}, atmospheric haze, crisp detail, photorealistic, no text`,
+      motion: "zoom-out"
+    }
+  ];
+
+  if (!GEMINI_API_KEY) return fallback;
+
+  try {
+    const res = await callGenerateContent({
+      model: CHAT_PRIMARY_MODEL,
+      contents: [{
+        role: "user",
+        parts: [{
+          text:
+            `Create a 3-scene visual storyboard for: "${cleanPrompt}".\n` +
+            `Return ONLY a valid JSON array of exactly 3 objects with keys:\n` +
+            `- "caption": short cinematic subtitle (max 9 words)\n` +
+            `- "prompt": vivid English image-generation prompt (photorealistic, no text/logos)\n` +
+            `- "motion": one of "zoom-in", "zoom-out", "pan-left", "pan-right"\n` +
+            `No markdown fences, no extra text.`
+        }]
+      }],
+      maxOutputTokens: 700,
+      thinkingLevel: "minimal",
+      timeoutMs: 18000,
+      retries: 0
+    });
+
+    const raw = (res.text || "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const s = raw.indexOf("[");
+    const e = raw.lastIndexOf("]");
+    if (s === -1 || e === -1) return fallback;
+    const parsed = JSON.parse(raw.slice(s, e + 1));
+    if (!Array.isArray(parsed) || parsed.length < 2) return fallback;
+
+    const motions = ["zoom-in", "pan-right", "zoom-out", "pan-left"];
+    return parsed.slice(0, 3).map((item, idx) => ({
+      caption: String(item?.caption || fallback[idx]?.caption || "").trim().slice(0, 100),
+      prompt: String(item?.prompt || fallback[idx]?.prompt || cleanPrompt).trim().slice(0, 600),
+      motion: motions.includes(item?.motion) ? item.motion : motions[idx % motions.length]
+    }));
+  } catch (err) {
+    console.warn("[Storyboard] Script fallback used:", err.message);
+    return fallback;
+  }
+}
+
+function buildStoryboardHtml(title, scenes) {
+  const safeTitle = escapeHtml(String(title || "Aura Motion Storyboard").slice(0, 70));
+  const safeJson = JSON.stringify(scenes)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<title>${safeTitle}</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #050811; color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden; user-select: none; -webkit-user-select: none;
+  }
+  #app {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+    background: radial-gradient(circle at 50% 35%, #111c36 0%, #050811 72%);
+  }
+  #top {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; font-size: 12px; color: #cbd5e1;
+    border-bottom: 1px solid rgba(148,163,184,0.16);
+  }
+  .pill {
+    background: rgba(56,189,248,0.16); color: #7dd3fc;
+    border: 1px solid rgba(56,189,248,0.35);
+    border-radius: 999px; padding: 3px 9px; font-weight: 600; font-size: 11px;
+  }
+  #stageWrap {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 14px; min-height: 0;
+  }
+  #stage {
+    position: relative; width: 100%; max-width: 720px; aspect-ratio: 1 / 1;
+    max-height: 100%; border-radius: 18px; overflow: hidden; background: #0b1120;
+    box-shadow: 0 22px 60px rgba(0,0,0,0.65);
+    border: 1px solid rgba(148,163,184,0.22);
+  }
+  .slide {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; opacity: 0; transform: scale(1.04);
+    transition: opacity 0.85s ease; will-change: transform, opacity;
+  }
+  .slide.active { opacity: 1; }
+  #vignette {
+    position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(to top, rgba(2,6,23,0.88) 0%, rgba(2,6,23,0.15) 36%, rgba(2,6,23,0.22) 100%);
+  }
+  #captionBox {
+    position: absolute; left: 16px; right: 16px; bottom: 18px; pointer-events: none;
+    text-align: center;
+  }
+  #sceneTag {
+    display: inline-block; font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
+    color: #7dd3fc; background: rgba(15,23,42,0.72); border-radius: 999px;
+    padding: 3px 9px; margin-bottom: 6px;
+  }
+  #caption {
+    font-size: 17px; font-weight: 700; line-height: 1.3;
+    text-shadow: 0 2px 12px rgba(0,0,0,0.9);
+  }
+  #controls {
+    padding: 12px 16px 18px; display: flex; flex-direction: column; gap: 10px;
+    background: rgba(15,23,42,0.82); border-top: 1px solid rgba(148,163,184,0.16);
+  }
+  #barBg {
+    height: 6px; width: 100%; background: #1e293b; border-radius: 999px; overflow: hidden;
+  }
+  #barFill {
+    height: 100%; width: 0%; background: linear-gradient(90deg, #2563eb, #38bdf8);
+    border-radius: 999px;
+  }
+  #dots {
+    display: flex; justify-content: center; gap: 8px;
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; border: none; padding: 0;
+    background: #475569; cursor: pointer;
+  }
+  .dot.active { background: #38bdf8; transform: scale(1.25); }
+  #btnRow {
+    display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
+  }
+  button.ctrl {
+    background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+    border-radius: 999px; padding: 9px 16px; font-size: 13px; font-weight: 600;
+    cursor: pointer; min-width: 68px;
+  }
+  button.ctrl.primary {
+    background: linear-gradient(90deg, #2563eb, #0ea5e9); border-color: #60a5fa;
+    min-width: 96px;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:65%;">${safeTitle}</span>
+    <span class="pill">Motion Storyboard</span>
+  </div>
+  <div id="stageWrap">
+    <div id="stage">
+      <div id="slides"></div>
+      <div id="vignette"></div>
+      <div id="captionBox">
+        <div id="sceneTag">SCENE 1</div>
+        <div id="caption"></div>
+      </div>
+    </div>
+  </div>
+  <div id="controls">
+    <div id="barBg"><div id="barFill"></div></div>
+    <div id="dots"></div>
+    <div id="btnRow">
+      <button class="ctrl" id="prevBtn">Prev</button>
+      <button class="ctrl primary" id="playBtn">Pause</button>
+      <button class="ctrl" id="nextBtn">Next</button>
+      <button class="ctrl" id="muteBtn">Sound On</button>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  const SCENES = ${safeJson};
+  const SCENE_MS = 4800;
+  const TOTAL_MS = SCENES.length * SCENE_MS;
+  const slidesEl = document.getElementById("slides");
+  const dotsEl = document.getElementById("dots");
+  const sceneTagEl = document.getElementById("sceneTag");
+  const captionEl = document.getElementById("caption");
+  const barFill = document.getElementById("barFill");
+  const playBtn = document.getElementById("playBtn");
+  const muteBtn = document.getElementById("muteBtn");
+
+  const imgEls = [];
+  const dotEls = [];
+
+  SCENES.forEach((sc, i) => {
+    const img = document.createElement("img");
+    img.className = "slide" + (i === 0 ? " active" : "");
+    img.src = sc.dataUrl;
+    img.alt = sc.caption || ("Scene " + (i + 1));
+    slidesEl.appendChild(img);
+    imgEls.push(img);
+
+    const dot = document.createElement("button");
+    dot.className = "dot" + (i === 0 ? " active" : "");
+    dot.addEventListener("click", () => jumpTo(i));
+    dotsEl.appendChild(dot);
+    dotEls.push(dot);
+  });
+
+  let playing = true;
+  let elapsed = 0;
+  let lastTs = performance.now();
+  let activeIdx = -1;
+
+  // Optional gentle Web Audio ambient chord
+  let audioCtx = null, masterGain = null, muted = true;
+  function initAudio() {
+    try {
+      if (audioCtx) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.0;
+      masterGain.connect(audioCtx.destination);
+      [130.81, 196.0, 261.63].forEach((freq, idx) => {
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = idx === 0 ? "sine" : "triangle";
+        osc.frequency.value = freq;
+        g.gain.value = idx === 0 ? 0.14 : 0.05;
+        osc.connect(g);
+        g.connect(masterGain);
+        osc.start();
+      });
+    } catch (_) {}
+  }
+  function setMuted(m) {
+    muted = m;
+    muteBtn.textContent = muted ? "Sound On" : "Mute";
+    try {
+      if (!muted) initAudio();
+      if (audioCtx && audioCtx.state === "suspended" && !muted) audioCtx.resume();
+      if (masterGain && audioCtx) {
+        masterGain.gain.setTargetAtTime(muted || !playing ? 0.0 : 0.25, audioCtx.currentTime, 0.25);
+      }
+    } catch (_) {}
+  }
+
+  function applyTransform(img, motion, p) {
+    let tx = 0, ty = 0, sc = 1.08;
+    if (motion === "zoom-in") { sc = 1.02 + 0.14 * p; }
+    else if (motion === "zoom-out") { sc = 1.16 - 0.14 * p; }
+    else if (motion === "pan-right") { sc = 1.14; tx = -4 + 8 * p; }
+    else { sc = 1.14; tx = 4 - 8 * p; }
+    img.style.transform = "scale(" + sc.toFixed(3) + ") translate(" + tx.toFixed(2) + "%, " + ty.toFixed(2) + "%)";
+  }
+
+  function renderFrame() {
+    const idx = Math.min(SCENES.length - 1, Math.floor(elapsed / SCENE_MS));
+    const localP = Math.min(1, Math.max(0, (elapsed - idx * SCENE_MS) / SCENE_MS));
+    if (idx !== activeIdx) {
+      activeIdx = idx;
+      imgEls.forEach((el, i) => el.classList.toggle("active", i === idx));
+      dotEls.forEach((el, i) => el.classList.toggle("active", i === idx));
+      sceneTagEl.textContent = "SCENE " + (idx + 1) + " / " + SCENES.length;
+      captionEl.textContent = SCENES[idx].caption || "";
+    }
+    applyTransform(imgEls[idx], SCENES[idx].motion, localP);
+    barFill.style.width = ((elapsed / TOTAL_MS) * 100).toFixed(2) + "%";
+  }
+
+  function jumpTo(i) {
+    elapsed = Math.max(0, Math.min(SCENES.length - 1, i)) * SCENE_MS;
+    activeIdx = -1;
+    renderFrame();
+  }
+
+  playBtn.addEventListener("click", () => {
+    playing = !playing;
+    playBtn.textContent = playing ? "Pause" : "Play";
+    lastTs = performance.now();
+    try {
+      if (masterGain && audioCtx) {
+        masterGain.gain.setTargetAtTime(muted || !playing ? 0.0 : 0.25, audioCtx.currentTime, 0.2);
+      }
+    } catch (_) {}
+  });
+  document.getElementById("prevBtn").addEventListener("click", () => jumpTo((activeIdx - 1 + SCENES.length) % SCENES.length));
+  document.getElementById("nextBtn").addEventListener("click", () => jumpTo((activeIdx + 1) % SCENES.length));
+  muteBtn.addEventListener("click", () => setMuted(!muted));
+
+  function tick(now) {
+    const dt = Math.min(100, now - lastTs);
+    lastTs = now;
+    if (playing) {
+      elapsed += dt;
+      if (elapsed >= TOTAL_MS) elapsed = 0;
+    }
+    renderFrame();
+    requestAnimationFrame(tick);
+  }
+  renderFrame();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>`;
+}
+
+async function generateStoryboardVideo(prompt) {
+  const startedAt = Date.now();
+  const plan = await planStoryboardScenes(prompt);
+
+  const settled = await Promise.allSettled(
+    plan.map((scene) => generateCloudflareImage(scene.prompt))
+  );
+
+  const frames = [];
+  let firstErr = "";
+  for (let i = 0; i < settled.length; i++) {
+    const s = settled[i];
+    if (s.status === "fulfilled" && s.value?.imageBase64) {
+      frames.push({
+        caption: plan[i].caption,
+        motion: plan[i].motion,
+        dataUrl: `data:${s.value.mimeType};base64,${s.value.imageBase64}`
+      });
+    } else if (!firstErr && s.status === "rejected") {
+      firstErr = s.reason?.message || "Cloudflare image generation failed.";
+    }
+  }
+
+  if (frames.length === 0) {
+    throw new Error(firstErr || "Could not generate storyboard frames via Cloudflare.");
+  }
+
+  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const videoHtml = buildStoryboardHtml(prompt, frames);
+  return {
+    videoHtml,
+    html: videoHtml,
+    isStoryboard: true,
+    isApp: true,
+    elapsedSec,
+    text: `Motion storyboard ready (${frames.length} scenes in ${elapsedSec}s). Tap Open Video Preview to play.`,
+    modelUsed: "flux-1-schnell storyboard (free tier)"
   };
 }
 
@@ -530,6 +905,7 @@ app.get("/", (req, res) => {
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
     cloudflareImageConfigured: Boolean(CF_ACCOUNT_ID && CF_API_TOKEN),
     imageProvider: IMAGE_PROVIDER,
+    videoProvider: VIDEO_PROVIDER,
     threeSupport: true,
     appChain: APP_CHAIN.map((c) => `${c.model}:${c.thinking}`),
     chatPrimary: CHAT_PRIMARY_MODEL,
@@ -546,6 +922,7 @@ app.get("/health", (req, res) => {
     ok: true,
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
     cloudflareImageConfigured: Boolean(CF_ACCOUNT_ID && CF_API_TOKEN),
+    videoProvider: VIDEO_PROVIDER,
     threeSupport: true
   });
 });
@@ -761,7 +1138,6 @@ app.post("/generate-image", async (req, res) => {
       }
     }
 
-    // Paid-tier Gemini fallback / primary
     const result = await callGenerateContent({
       model: IMAGE_MODEL,
       contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -796,14 +1172,26 @@ app.post("/generate-image", async (req, res) => {
   }
 });
 
-// Video generation via Interactions API (cost-capped; requires paid billing)
+// Video generation: Paid Gemini Omni MP4 OR automatic free Storyboard Motion Video (Cloudflare FLUX)
 app.post("/generate-video", async (req, res) => {
   try {
-    if (!GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured in Render environment variables." });
-    }
     const prompt = String(req.body?.prompt || req.body?.message || "").trim();
     if (!prompt) return res.status(400).json({ error: "Missing 'prompt'." });
+
+    const hasCF = Boolean(CF_ACCOUNT_ID && CF_API_TOKEN);
+
+    if (VIDEO_PROVIDER === "storyboard") {
+      const sb = await generateStoryboardVideo(prompt);
+      return res.json(sb);
+    }
+
+    if (!GEMINI_API_KEY) {
+      if (VIDEO_PROVIDER === "auto" && hasCF) {
+        const sb = await generateStoryboardVideo(prompt);
+        return res.json(sb);
+      }
+      return res.status(500).json({ error: "GEMINI_API_KEY is not configured in Render environment variables." });
+    }
 
     const reqSec = parseInt(String(req.body?.duration || VIDEO_MAX_SECONDS).replace(/[^\d]/g, ""), 10) || VIDEO_MAX_SECONDS;
     const duration = `${Math.min(VIDEO_MAX_SECONDS, Math.max(3, reqSec))}s`;
@@ -831,8 +1219,14 @@ app.post("/generate-video", async (req, res) => {
     if (!response.ok) {
       const rawText = await response.text().catch(() => "");
       const info = buildErrorInfo(response.status, rawText, VIDEO_MODEL);
+      // Automatically fall back to free Storyboard Motion Video when paid video returns 402/429
+      if ((info.status === 402 || info.status === 429) && VIDEO_PROVIDER === "auto" && hasCF) {
+        console.warn("[/generate-video] Paid video unavailable, falling back to free Storyboard:", info.status);
+        const sb = await generateStoryboardVideo(prompt);
+        return res.json(sb);
+      }
       const extra = info.status === 402
-        ? " Real AI video has no free API tier — enable paid Gemini billing, or use a free Storyboard Motion fallback."
+        ? " Real AI video has no free API tier — enable paid Gemini billing or set VIDEO_PROVIDER=storyboard."
         : "";
       return res.status(info.status).json({ error: info.message + extra });
     }
@@ -888,6 +1282,6 @@ app.post("/generate-video", async (req, res) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(
-    `Aura AI server ready on port ${PORT} (Node ${process.version}, three=true, geminiKey=${Boolean(GEMINI_API_KEY)}, cfImage=${Boolean(CF_ACCOUNT_ID && CF_API_TOKEN)})`
+    `Aura AI server ready on port ${PORT} (Node ${process.version}, three=true, geminiKey=${Boolean(GEMINI_API_KEY)}, cfImage=${Boolean(CF_ACCOUNT_ID && CF_API_TOKEN)}, videoProvider=${VIDEO_PROVIDER})`
   );
 });
