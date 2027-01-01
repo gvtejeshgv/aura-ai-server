@@ -35,7 +35,7 @@ const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const IMAGE_PROVIDER = (process.env.IMAGE_PROVIDER || "auto").trim().toLowerCase(); // "auto" | "cloudflare" | "gemini"
 
 // Video provider & cost guardrails
-// "auto": tries paid Gemini Omni first, falls back to free Storyboard Motion Video on 402
+// "auto": tries paid Gemini Omni first, falls back to free Storyboard Motion Video on 402/429
 // "storyboard": skips Gemini Omni and builds free Storyboard Motion Video immediately
 // "gemini": strict paid Gemini Omni MP4 only
 const VIDEO_PROVIDER = (process.env.VIDEO_PROVIDER || "auto").trim().toLowerCase();
@@ -240,7 +240,9 @@ function buildStoryboardHtml(title, scenes) {
   const safeJson = JSON.stringify(scenes)
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026");
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -396,7 +398,7 @@ function buildStoryboardHtml(title, scenes) {
 
   let playing = true;
   let elapsed = 0;
-  let lastTs = performance.now();
+  let lastTs = null;
   let activeIdx = -1;
 
   // Optional gentle Web Audio ambient chord
@@ -444,20 +446,25 @@ function buildStoryboardHtml(title, scenes) {
   }
 
   function renderFrame() {
-    const idx = Math.min(SCENES.length - 1, Math.floor(elapsed / SCENE_MS));
+    if (!SCENES.length) return;
+    elapsed = Math.max(0, Math.min(TOTAL_MS, elapsed));
+    const idx = Math.max(0, Math.min(SCENES.length - 1, Math.floor(elapsed / SCENE_MS)));
+    const scene = SCENES[idx];
+    if (!scene) return;
     const localP = Math.min(1, Math.max(0, (elapsed - idx * SCENE_MS) / SCENE_MS));
     if (idx !== activeIdx) {
       activeIdx = idx;
       imgEls.forEach((el, i) => el.classList.toggle("active", i === idx));
       dotEls.forEach((el, i) => el.classList.toggle("active", i === idx));
       sceneTagEl.textContent = "SCENE " + (idx + 1) + " / " + SCENES.length;
-      captionEl.textContent = SCENES[idx].caption || "";
+      captionEl.textContent = scene.caption || "";
     }
-    applyTransform(imgEls[idx], SCENES[idx].motion, localP);
-    barFill.style.width = ((elapsed / TOTAL_MS) * 100).toFixed(2) + "%";
+    if (imgEls[idx]) applyTransform(imgEls[idx], scene.motion, localP);
+    barFill.style.width = (TOTAL_MS > 0 ? (elapsed / TOTAL_MS) * 100 : 0).toFixed(2) + "%";
   }
 
   function jumpTo(i) {
+    if (!SCENES.length) return;
     elapsed = Math.max(0, Math.min(SCENES.length - 1, i)) * SCENE_MS;
     activeIdx = -1;
     renderFrame();
@@ -473,12 +480,19 @@ function buildStoryboardHtml(title, scenes) {
       }
     } catch (_) {}
   });
-  document.getElementById("prevBtn").addEventListener("click", () => jumpTo((activeIdx - 1 + SCENES.length) % SCENES.length));
-  document.getElementById("nextBtn").addEventListener("click", () => jumpTo((activeIdx + 1) % SCENES.length));
+  document.getElementById("prevBtn").addEventListener("click", () => {
+    const cur = activeIdx >= 0 ? activeIdx : 0;
+    jumpTo((cur - 1 + SCENES.length) % SCENES.length);
+  });
+  document.getElementById("nextBtn").addEventListener("click", () => {
+    const cur = activeIdx >= 0 ? activeIdx : 0;
+    jumpTo((cur + 1) % SCENES.length);
+  });
   muteBtn.addEventListener("click", () => setMuted(!muted));
 
   function tick(now) {
-    const dt = Math.min(100, now - lastTs);
+    if (lastTs === null) lastTs = now;
+    const dt = Math.max(0, Math.min(100, now - lastTs));
     lastTs = now;
     if (playing) {
       elapsed += dt;
@@ -530,7 +544,7 @@ async function generateStoryboardVideo(prompt) {
     isStoryboard: true,
     isApp: true,
     elapsedSec,
-    text: `Motion storyboard ready (${frames.length} scenes in ${elapsedSec}s). Tap Open Video Preview to play.`,
+    text: `Motion storyboard ready (${frames.length} scenes in ${elapsedSec}s). Tap Open Live Preview to play.`,
     modelUsed: "flux-1-schnell storyboard (free tier)"
   };
 }
